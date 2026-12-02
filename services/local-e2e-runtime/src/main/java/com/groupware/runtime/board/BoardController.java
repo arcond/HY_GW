@@ -17,6 +17,9 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeSet;
 
+import static com.groupware.runtime.board.BoardAccess.isSystemAdmin;
+import static com.groupware.runtime.board.BoardAccess.roleCsv;
+
 /**
  * [게시판] 목록 + 관리자 게시판 추가 + 게시글 + 비밀댓글 + 읽음확인
  * - 보안 의도: 게시판의 read_roles/write_roles 와 활성 법인(또는 ALL)을 함께 확인한다.
@@ -28,6 +31,7 @@ public class BoardController {
 
     private static final String SECRET_COMMENT_MASK = "비밀 댓글입니다.";
     private static final String CONFIDENTIAL_MASK = "[대외비] 정규직 + 사내망/VPN 접속 시에만 본문을 열람할 수 있습니다.";
+    private static final String CONFIDENTIAL_ATTACHMENT_MASK = "[대외비 첨부파일]";
 
     /** 게시판 역할 지정에 허용되는 값 (임의 문자열 저장 차단) */
     private static final Set<String> BOARD_ROLE_VALUES = Set.of("EMPLOYEE", "DEPT_HEAD", "ENTITY_HEAD", "HR_ADMIN", "SYSTEM_ADMIN");
@@ -35,11 +39,13 @@ public class BoardController {
     private final JdbcTemplate jdbc;
     private final DbAuditAndRlsSupport rlsAudit;
     private final ResourceAuthorizer authorizer;
+    private final BoardAccess access;
 
-    public BoardController(JdbcTemplate jdbc, DbAuditAndRlsSupport rlsAudit, ResourceAuthorizer authorizer) {
+    public BoardController(JdbcTemplate jdbc, DbAuditAndRlsSupport rlsAudit, ResourceAuthorizer authorizer, BoardAccess access) {
         this.jdbc = jdbc;
         this.rlsAudit = rlsAudit;
         this.authorizer = authorizer;
+        this.access = access;
     }
 
     @GetMapping("/boards")
@@ -89,7 +95,7 @@ public class BoardController {
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "READ")
     public List<Map<String, Object>> listPosts(AuthContext ctx, @PathVariable Long boardId) {
         rlsAudit.applyRls(ctx);
-        requireVisibleBoard(ctx, boardId);
+        access.requireVisibleBoard(ctx, boardId);
         boolean canViewConfidential = SecurityLevels.canViewConfidential(ctx);
         List<Map<String, Object>> posts = jdbc.queryForList(
             "SELECT post_id, board_id, company_code, author_user_id, title, content_html, security_level, is_pinned, created_at_utc " +
@@ -101,9 +107,21 @@ public class BoardController {
             String postAuthor = String.valueOf(post.get("author_user_id"));
 
             // 대외비 게시글: 정규직 + 사내망이 아니면 본문을 내려보내지 않는다 (목록 제목만 노출)
-            if ("CONFIDENTIAL".equals(String.valueOf(post.get("security_level"))) && !canViewConfidential) {
+            boolean maskConfidential = "CONFIDENTIAL".equals(String.valueOf(post.get("security_level"))) && !canViewConfidential;
+            if (maskConfidential) {
                 post.put("content_html", CONFIDENTIAL_MASK);
             }
+
+            // 첨부 메타데이터 (저장 키는 내려보내지 않는다). 대외비 열람 조건이 안 되면 파일명도 가린다 (파일명으로 내용 유추 차단).
+            List<Map<String, Object>> attachments = jdbc.queryForList(
+                "SELECT file_id, original_name, content_type, file_size_bytes, security_level, uploaded_at_utc " +
+                "FROM board_attachments WHERE post_id = ? ORDER BY file_id ASC",
+                postId
+            );
+            if (maskConfidential) {
+                attachments.forEach(a -> a.put("original_name", CONFIDENTIAL_ATTACHMENT_MASK));
+            }
+            post.put("attachments", attachments);
 
             List<Map<String, Object>> comments = jdbc.queryForList(
                 "SELECT comment_id, author_user_id, content, is_secret, created_at_utc FROM board_comments WHERE post_id = ? ORDER BY comment_id ASC",
@@ -128,7 +146,7 @@ public class BoardController {
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "CREATE")
     public Map<String, Object> createPost(AuthContext ctx, @PathVariable Long boardId, @RequestBody Map<String, Object> req) {
         rlsAudit.applyRls(ctx);
-        Map<String, Object> board = requireVisibleBoard(ctx, boardId);
+        Map<String, Object> board = access.requireVisibleBoard(ctx, boardId);
         // 게시판별 쓰기 역할(write_roles)이 없으면 403 (예: 공지 게시판은 HR_ADMIN만 작성)
         if (!Boolean.TRUE.equals(board.get("can_write"))) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "이 게시판에 글을 쓸 권한이 없습니다.");
@@ -156,7 +174,7 @@ public class BoardController {
     public Map<String, Object> addComment(AuthContext ctx, @PathVariable Long postId, @RequestBody Map<String, Object> req) {
         rlsAudit.applyRls(ctx);
         // 활성 법인(또는 전사 공통) 게시판의 게시글에만 댓글 허용 — 타 법인 게시글은 존재 여부도 노출하지 않음(404)
-        Map<String, Object> post = requireVisiblePost(ctx, postId);
+        Map<String, Object> post = access.requireVisiblePost(ctx, postId);
         boolean secret = Boolean.TRUE.equals(req.get("isSecret"));
         if (secret && !Boolean.TRUE.equals(post.get("allow_secret_comment"))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "이 게시판은 비밀댓글을 허용하지 않습니다.");
@@ -179,51 +197,12 @@ public class BoardController {
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "READ")
     public Map<String, Object> markRead(AuthContext ctx, @PathVariable Long postId) {
         rlsAudit.applyRls(ctx);
-        requireVisiblePost(ctx, postId); // 타 법인 게시글 읽음 처리 차단
+        access.requireVisiblePost(ctx, postId); // 타 법인 게시글 읽음 처리 차단
         jdbc.update(
             "INSERT INTO board_read_receipts (post_id, user_id, company_code) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             postId, ctx.userId(), ctx.activeCompanyCode()
         );
         return Map.of("read", true);
-    }
-
-    /** 활성 법인 또는 전사 공통(ALL)의 활성 게시판이고 read_roles 를 만족하는지 확인. 아니면 404 */
-    private Map<String, Object> requireVisibleBoard(AuthContext ctx, Long boardId) {
-        List<Map<String, Object>> boards = jdbc.queryForList(
-            "SELECT board_id, company_code, allow_secret_comment, " +
-            "(write_roles && string_to_array(?, ',') OR ?) AS can_write FROM board_masters " +
-            "WHERE board_id = ? AND active_yn = TRUE AND company_code IN ('ALL', ?) " +
-            "AND (read_roles && string_to_array(?, ',') OR ?)",
-            roleCsv(ctx), isSystemAdmin(ctx), boardId, ctx.activeCompanyCode(), roleCsv(ctx), isSystemAdmin(ctx)
-        );
-        if (boards.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "게시판을 찾을 수 없습니다.");
-        }
-        return boards.get(0);
-    }
-
-    /** 활성 법인(또는 ALL) 게시판에 속한, 활성 법인(또는 ALL) 게시글인지 확인. 아니면 404 */
-    private Map<String, Object> requireVisiblePost(AuthContext ctx, Long postId) {
-        List<Map<String, Object>> posts = jdbc.queryForList(
-            "SELECT p.post_id, p.board_id, p.company_code, p.author_user_id, m.allow_secret_comment " +
-            "FROM board_posts p JOIN board_masters m ON m.board_id = p.board_id AND m.active_yn = TRUE " +
-            "WHERE p.post_id = ? AND p.company_code IN ('ALL', ?) AND m.company_code IN ('ALL', ?) " +
-            "AND (m.read_roles && string_to_array(?, ',') OR ?)",
-            postId, ctx.activeCompanyCode(), ctx.activeCompanyCode(), roleCsv(ctx), isSystemAdmin(ctx)
-        );
-        if (posts.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "게시글을 찾을 수 없습니다.");
-        }
-        return posts.get(0);
-    }
-
-    /** 사용자 역할을 PostgreSQL string_to_array 입력용 CSV로 변환 (역할 값은 서버가 계산한 것만 사용) */
-    private static String roleCsv(AuthContext ctx) {
-        return String.join(",", new TreeSet<>(ctx.roles()));
-    }
-
-    private static boolean isSystemAdmin(AuthContext ctx) {
-        return ctx.hasAnyRole(List.of("SYSTEM_ADMIN"));
     }
 
     /** 요청의 역할 목록을 허용 값으로만 검증. 비어 있으면 EMPLOYEE(전 임직원) */

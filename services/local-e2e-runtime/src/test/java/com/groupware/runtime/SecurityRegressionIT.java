@@ -10,6 +10,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.context.DynamicPropertyRegistry;
 import org.springframework.test.context.DynamicPropertySource;
 import org.springframework.test.web.servlet.MockMvc;
@@ -36,7 +37,9 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.oauth2Login;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 /**
@@ -87,6 +90,14 @@ class SecurityRegressionIT {
         r.add("groupware.mailpit.api-url", () -> "http://127.0.0.1:9/api/v1");
         // 10.0.0.0/8 접속만 사내망으로 인정 (MockMvc 기본 127.0.0.1은 사외망)
         r.add("groupware.security.internal-networks", () -> "10.0.0.0/8");
+        // 첨부파일은 실행마다 새 임시 디렉터리에 저장
+        Path boardFiles;
+        try {
+            boardFiles = Files.createTempDirectory("gw-board-files-it");
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException(e);
+        }
+        r.add("groupware.storage.board-files-root", boardFiles::toString);
     }
 
     @Autowired MockMvc mvc;
@@ -285,6 +296,87 @@ class SecurityRegressionIT {
         // IdP의 접미사 없는 HR_ADMIN은 법인 관리자 권한이 되지 않는다
         json(postJson("/admin/boards", Map.of("boardCode", "HR_X", "boardName", "x")).with(user("staff.kr", "EMPLOYEE", "HR_ADMIN")), 403);
         json(postJson("/admin/boards", Map.of("boardCode", "HR_KR", "boardName", "x")).with(user("staff.kr", "EMPLOYEE", "HR_ADMIN_KR")), 200);
+    }
+
+    // ---------------------------------------------------------------- 게시판 첨부파일
+
+    private static final byte[] PDF_BYTES = "%PDF-1.4\n% test only\n".getBytes(java.nio.charset.StandardCharsets.US_ASCII);
+
+    private MockHttpServletRequestBuilder upload(long postId, String fileName, byte[] content) {
+        return multipart("/bff/v1/boards/posts/" + postId + "/attachments")
+            .file(new MockMultipartFile("file", fileName, "application/octet-stream", content))
+            .with(csrf());
+    }
+
+    private long krGeneralPost(RequestPostProcessor who, String securityLevel) throws Exception {
+        long boardId = boardId(json(get("/bff/v1/boards").with(who), 200), "KR_GENERAL");
+        return json(postJson("/boards/" + boardId + "/posts", Map.of("title", "att-" + securityLevel, "content", "x",
+            "securityLevel", securityLevel)).with(who), 200).get("postId").asLong();
+    }
+
+    @Test @Order(23)
+    void 첨부_업로드는_작성자만_허용형식만_가능하고_등급은_게시글을_따른다() throws Exception {
+        long postId = krGeneralPost(staffKr(), "INTERNAL");
+
+        // 요청에 PUBLIC을 넣어도 게시글 등급(INTERNAL)을 따른다
+        JsonNode up = json(upload(postId, "보고서.pdf", PDF_BYTES).param("securityLevel", "PUBLIC").with(staffKr()), 200);
+        assertThat(up.get("securityLevel").asText()).isEqualTo("INTERNAL");
+
+        json(upload(postId, "x.pdf", PDF_BYTES).with(ceoKr()), 403);          // 작성자가 아님
+        json(upload(postId, "x.pdf", PDF_BYTES).with(staffVn()), 404);        // 타 법인
+        json(upload(postId, "run.exe", "MZ".getBytes()).with(staffKr()), 400); // 확장자 화이트리스트
+        json(upload(postId, "fake.pdf", "MZ\u0090\u0000".getBytes()).with(staffKr()), 400); // 확장자만 바꾼 파일
+        json(upload(postId, "page.html", "<script>".getBytes()).with(staffKr()), 400);
+        json(upload(postId, "", PDF_BYTES).with(staffKr()), 400);
+        mvc.perform(multipart("/bff/v1/boards/posts/" + postId + "/attachments")
+                .file(new MockMultipartFile("file", "x.pdf", "application/pdf", PDF_BYTES)).with(staffKr()))
+            .andExpect(status().isForbidden()); // CSRF 토큰 없음
+
+        // 목록에는 메타데이터만 나오고 저장 키는 노출되지 않는다
+        long boardId = boardId(json(get("/bff/v1/boards").with(staffKr()), 200), "KR_GENERAL");
+        String posts = json(get("/bff/v1/boards/" + boardId + "/posts").with(ceoKr()), 200).toString();
+        assertThat(posts).contains("보고서.pdf").doesNotContain("stored_key");
+    }
+
+    @Test @Order(24)
+    void 첨부_다운로드는_DB_보안등급으로_재판정되고_허용거부가_감사로그에_남는다() throws Exception {
+        long postId = krGeneralPost(staffKr(), "INTERNAL");
+        long fileId = json(upload(postId, "plan.pdf", PDF_BYTES).with(staffKr()), 200).get("fileId").asLong();
+
+        mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(ceoKr())).andExpect(status().isForbidden()); // 사외망 INTERNAL
+        byte[] body = mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(internal(ceoKr())))
+            .andExpect(status().isOk())
+            .andExpect(header().string("Content-Type", "application/pdf"))
+            .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
+            .andExpect(header().string("Content-Disposition", org.hamcrest.Matchers.startsWith("attachment")))
+            .andReturn().getResponse().getContentAsByteArray();
+        assertThat(body).isEqualTo(PDF_BYTES);
+
+        mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(internal(staffVn()))).andExpect(status().isNotFound());
+        assertThat(auditDecisions("resource_type = 'BOARD_ATTACHMENT' AND action_code = 'DOWNLOAD' AND resource_id = '" + fileId + "'"))
+            .containsExactly("DENY", "ALLOW");
+
+        // PUBLIC 게시글의 첨부는 사외망에서도 받을 수 있다
+        long publicPost = krGeneralPost(staffKr(), "PUBLIC");
+        long publicFile = json(upload(publicPost, "notice.txt", "hello".getBytes()).with(staffKr()), 200).get("fileId").asLong();
+        mvc.perform(get("/bff/v1/boards/attachments/" + publicFile).with(ceoKr()))
+            .andExpect(status().isOk())
+            .andExpect(header().string("Content-Type", org.hamcrest.Matchers.startsWith("text/plain")));
+    }
+
+    @Test @Order(25)
+    void 대외비_첨부는_조건밖에서_파일명도_가리고_다운로드를_막는다() throws Exception {
+        long postId = krGeneralPost(staffKr(), "CONFIDENTIAL");
+        long fileId = json(upload(postId, "인수합병_계획.pdf", PDF_BYTES).with(staffKr()), 200).get("fileId").asLong();
+        long boardId = boardId(json(get("/bff/v1/boards").with(staffKr()), 200), "KR_GENERAL");
+
+        assertThat(json(get("/bff/v1/boards/" + boardId + "/posts").with(ceoKr()), 200).toString())
+            .doesNotContain("인수합병_계획.pdf").contains("[대외비 첨부파일]");
+        assertThat(json(get("/bff/v1/boards/" + boardId + "/posts").with(internal(ceoKr())), 200).toString())
+            .contains("인수합병_계획.pdf");
+
+        mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(ceoKr())).andExpect(status().isForbidden());
+        mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(internal(ceoKr()))).andExpect(status().isOk());
     }
 
     // ---------------------------------------------------------------- DB 계층 RLS (앱 계정 직접 접속)

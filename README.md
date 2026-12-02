@@ -20,7 +20,7 @@ ERP SSOT 조직 정보(겸직·부서 계층)를 기반으로 합니다. 참고 
 | --- | --- |
 | `portal` | `/me`, `/health` |
 | `approval` | 결재 양식·문서·결재 처리·PDF(`ApprovalController`), 전자서명(`SignatureController`), 결재선 계산(`ApprovalLineResolver`) |
-| `board` | 게시판·게시글·비밀댓글·읽음확인 |
+| `board` | 게시판·게시글·비밀댓글·읽음확인(`BoardController`), 첨부파일(`BoardAttachmentController`), 가시성 판정(`BoardAccess`) |
 | `mail` | Mailpit 발송·받은편지함 |
 | `audit` | 관리자 감사 로그 조회 |
 | `common` | RLS·감사 기록(`DbAuditAndRlsSupport`), 사전 검사 거부 기록, 리소스 재판정(`ResourceAuthorizer`), 보안등급 규칙, 알림 메일 |
@@ -53,7 +53,7 @@ gradle test   # Docker 필요 (Testcontainers)
 
 - `libs/common-authz`: 정책 엔진(법인 격리·ALL 쓰기·관리자·결재자·대외비), 클라이언트 IP/사내망 판정, IdP 역할 법인 범위 단위 테스트.
 - `services/local-e2e-runtime` `SecurityRegressionIT`: PostgreSQL 16 컨테이너에 `infra/db` 초기화 스크립트를 그대로 적용하고 앱은 `gw_app`으로 접속해
-  신원 헤더 위조, CSRF, 결재 순서·전결·타법인, 결재선 계산, 비밀댓글, 게시판 역할, 관리자 범위, RLS(세션 변수 없음·타법인 쓰기·감사로그 삭제)를 검증한다.
+  신원 헤더 위조, CSRF, 결재 순서·전결·타법인, 결재선 계산, 비밀댓글, 게시판 역할, 첨부파일(업로드 권한·형식 검증·등급 재판정·대외비 파일명 마스킹), 관리자 범위, RLS(세션 변수 없음·타법인 쓰기·감사로그 삭제)를 검증한다.
 - GitHub Actions(`.github/workflows/ci.yml`)가 PR·main 푸시마다 위 테스트와 프론트엔드 빌드를 실행한다.
 
 ## 개발 규칙 (보안)
@@ -78,16 +78,22 @@ gradle test   # Docker 필요 (Testcontainers)
 - IdP(Keycloak) 역할은 `EMPLOYEE`, `SYSTEM_ADMIN` 만 그룹 전체에 적용된다. 법인 관리자는 ERP 배정의 `HR_ADMIN` 또는 Keycloak 역할 `HR_ADMIN_<법인>`(예: `HR_ADMIN_KR`)으로 부여한다.
 - 주요 변경·다운로드는 `rlsAudit.recordAudit(...)` 로 `central_audit_logs` 에 남긴다. 거부 직후 롤백되거나 읽기 전용 트랜잭션인 경우 `recordAuditIndependently(...)` 를 쓴다.
 
-### 3. 시간 & ERP SSOT
+### 3. 파일 업로드
+- 게시판 첨부는 `AttachmentValidator`(확장자 화이트리스트 + 파일 시그니처 + 파일명 검증, 20MB)와 `AttachmentStorage`(키 = `법인/UUID.확장자`, 루트 밖 경로 거부)를 쓴다.
+- 업로드는 게시글 작성자만, 보안등급은 요청 값이 아니라 게시글 등급을 따른다. Content-Type은 확장자로 서버가 정한다.
+- 다운로드는 게시판 가시성(법인 + `read_roles`) 확인 후 DB의 보안등급으로 재판정하고, 허용·거부를 모두 감사 로그에 남긴다. 응답은 `attachment` + `no-store`.
+- 저장 위치는 `GROUPWARE_BOARD_FILES_ROOT`(compose 에서는 `gw-board-files` 볼륨).
+
+### 4. 시간 & ERP SSOT
 - DB 시간은 `TIMESTAMPTZ`(UTC), 프론트엔드는 `formatUtcToLocal` 로 표시한다.
 - 사용자·조직(`erp_users`, `erp_departments`, `user_dept_assignments`)은 ERP 동기화가 원천이며 앱 계정은 읽기만 한다.
 - 결재선은 양식의 `default_steps_json` 과 부서 계층(`parent_dept_id`)으로 서버가 계산한다. 결재자를 찾지 못하면 기안을 거부한다(422).
 
-### 4. 주석
+### 5. 주석
 - 신규·수정 코드에는 동작과 보안 의도를 설명하는 한글 주석을 단다.
 
 ## 알려진 제약 (runtime 에 아직 없는 기능)
-- 게시판 첨부파일 업로드·다운로드 API가 없다 (`board_attachments` 테이블만 있음).
+- 게시판 첨부파일은 삭제 API와 악성코드 검사가 없다. 저장소는 로컬 디스크(볼륨)이며 객체 스토리지 연동은 아직 없다.
 - 전자서명 저장 시 이미지 형식·크기를 검증하지 않는다.
 - ERP 동기화가 없다. 사용자·조직은 `infra/db` 시드 데이터로만 채워진다.
 - 결재 처리 결과 알림 메일이 기안자가 아니라 `admin.kr` 로 고정 발송된다.

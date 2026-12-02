@@ -4,8 +4,8 @@ import { SecurityLevel, useGroupware } from "../context/GroupwareContext";
 /** [게시판 모듈] — 법인 격리 게시판 목록 · 글쓰기 · 비밀댓글 · 공지 읽음확인 · ABAC 첨부 다운로드 */
 export const BoardPage: React.FC = () => {
   const {
-    activeCompany, internalNetwork, userName,
-    boards, posts, loadBoardPosts, addPost, addComment, markPostRead, formatUtcToLocal,
+    activeCompany, userName,
+    boards, posts, loadBoardPosts, addPost, downloadAttachment, addComment, markPostRead, formatUtcToLocal,
   } = useGroupware();
 
   const visibleBoards = boards.filter((b) => b.companyCode === "ALL" || b.companyCode === activeCompany);
@@ -20,7 +20,7 @@ export const BoardPage: React.FC = () => {
   const [title, setTitle] = useState("");
   const [content, setContent] = useState("");
   const [secLevel, setSecLevel] = useState<SecurityLevel>("INTERNAL");
-  const [fileName, setFileName] = useState("");
+  const [file, setFile] = useState<File | null>(null);
 
   // 댓글 상태
   const [commentText, setCommentText] = useState("");
@@ -44,18 +44,12 @@ export const BoardPage: React.FC = () => {
       content,
       securityLevel: secLevel,
       isPinned: false,
-      attachmentName: fileName || undefined,
-    });
-    setTitle(""); setContent(""); setFileName(""); setWriting(false);
+    }, file ?? undefined);
+    setTitle(""); setContent(""); setFile(null); setWriting(false);
   };
 
-  const handleDownload = (attachment: string, level: SecurityLevel) => {
-    if (!internalNetwork && level !== "PUBLIC") {
-      alert("[ABAC 차단] 사외망 환경에서는 사내한/대외비 첨부파일 다운로드가 제한됩니다.");
-      return;
-    }
-    alert(`첨부파일 다운로드 허용: ${attachment} (보안등급: ${level})`);
-  };
+  const formatSize = (bytes: number) =>
+    bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : `${Math.max(1, Math.round(bytes / 1024))}KB`;
 
   return (
     <div className="split-layout">
@@ -119,8 +113,8 @@ export const BoardPage: React.FC = () => {
             </div>
             {currentBoard?.allowAttachment && (
               <div className="field">
-                <label>첨부파일 (확장자 화이트리스트 검증)</label>
-                <input type="file" onChange={(e) => setFileName(e.target.files?.[0]?.name ?? "")} />
+                <label>첨부파일 (pdf·docx·xlsx·pptx·이미지·txt·csv·zip, 20MB 이하 — 보안등급은 게시글 등급을 따름)</label>
+                <input type="file" accept=".pdf,.docx,.xlsx,.pptx,.png,.jpg,.jpeg,.gif,.txt,.csv,.zip" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
               </div>
             )}
             <button type="submit" className="btn btn-primary">등록</button>
@@ -136,11 +130,14 @@ export const BoardPage: React.FC = () => {
             <div style={{ background: "#f8fafc", padding: 16, borderRadius: 8, whiteSpace: "pre-wrap", marginBottom: 14 }}>
               {selectedPost.content}
             </div>
-            {selectedPost.attachmentName && (
-              <div style={{ marginBottom: 16 }}>
-                <button className="btn btn-sm" onClick={() => handleDownload(selectedPost.attachmentName!, selectedPost.securityLevel)}>
-                  📎 {selectedPost.attachmentName} 다운로드
-                </button>
+            {selectedPost.attachments.length > 0 && (
+              <div style={{ marginBottom: 16, display: "flex", flexWrap: "wrap", gap: 6 }}>
+                {/* 다운로드 허용 여부는 서버가 판정한다 (사외망·대외비 조건은 403으로 돌아옴) */}
+                {selectedPost.attachments.map((a) => (
+                  <button key={a.fileId} className="btn btn-sm" onClick={() => void downloadAttachment(a.fileId, a.name)}>
+                    📎 {a.name} ({formatSize(a.sizeBytes)})
+                  </button>
+                ))}
               </div>
             )}
             <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: 14 }}>
@@ -177,7 +174,7 @@ export const BoardPage: React.FC = () => {
             <tbody>
               {boardPosts.map((p) => (
                 <tr key={p.postId} style={{ cursor: "pointer" }} onClick={() => { setSelectedPostId(p.postId); markPostRead(p.postId); }}>
-                  <td>{p.isPinned ? "📌 " : ""}<strong>{p.title}</strong> {p.attachmentName ? "📎" : ""}</td>
+                  <td>{p.isPinned ? "📌 " : ""}<strong>{p.title}</strong> {p.attachments.length > 0 ? "📎" : ""}</td>
                   <td>{p.authorName}</td>
                   <td><span className="badge badge-slate">{p.securityLevel}</span></td>
                   <td style={{ color: "#64748b", whiteSpace: "nowrap" }}>{formatUtcToLocal(p.createdAtUtc)}</td>
