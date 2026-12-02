@@ -1,5 +1,6 @@
 package com.groupware.runtime.controller;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.groupware.authz.annotation.RequireGroupwareAuthz;
 import com.groupware.authz.engine.PolicyEvaluator;
 import com.groupware.authz.model.AuthContext;
@@ -26,8 +27,6 @@ import java.util.*;
 
 /**
  * [Live E2E BFF -> PostgreSQL(RLS) + Mailpit 통합 컨트롤러]
- * 프론트엔드의 모든 버튼(전자결재 기안/승인/반려/대결/전결/서명/PDF, 게시판 CRUD/비밀댓글/읽음확인,
- * 관리자 양식·게시판 동적 추가, Mailpit 실제 메일 발송/수신, 중앙 감사로그 조회)을 실제 DB와 연결합니다.
  */
 @RestController
 @RequestMapping("/bff/v1")
@@ -37,6 +36,7 @@ public class LivePortalApiController {
     private final DbAuditAndRlsSupport rlsAudit;
     private final PolicyEvaluator policyEvaluator;
     private final JavaMailSender mailSender;
+    private final ObjectMapper objectMapper;
     private final RestClient restClient = RestClient.create();
 
     @Value("${groupware.mailpit.api-url:http://mailpit:8025/api/v1}")
@@ -46,12 +46,14 @@ public class LivePortalApiController {
         JdbcTemplate jdbc,
         DbAuditAndRlsSupport rlsAudit,
         PolicyEvaluator policyEvaluator,
-        JavaMailSender mailSender
+        JavaMailSender mailSender,
+        ObjectMapper objectMapper
     ) {
         this.jdbc = jdbc;
         this.rlsAudit = rlsAudit;
         this.policyEvaluator = policyEvaluator;
         this.mailSender = mailSender;
+        this.objectMapper = objectMapper;
     }
 
     @GetMapping("/health")
@@ -60,9 +62,7 @@ public class LivePortalApiController {
         return Map.of("status", "UP", "db", one != null && one == 1 ? "POSTGRES_CONNECTED" : "ERROR", "utc", Instant.now().toString());
     }
 
-    // =========================================================================
     // 1. 전자결재 양식 (조회 + 관리자 동적 추가)
-    // =========================================================================
     @GetMapping("/approvals/forms")
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "READ")
@@ -78,7 +78,7 @@ public class LivePortalApiController {
     @PostMapping("/admin/approval-forms")
     @Transactional
     @RequireGroupwareAuthz(resource = "APPROVAL_FORM", action = "ADMIN_MANAGE")
-    public Map<String, Object> createApprovalForm(AuthContext ctx, @RequestBody Map<String, Object> req) {
+    public Map<String, Object> createApprovalForm(AuthContext ctx, @RequestBody Map<String, Object> req) throws Exception {
         rlsAudit.applyRls(ctx.activeCompanyCode());
         String company = String.valueOf(req.getOrDefault("companyCode", ctx.activeCompanyCode()));
         String formCode = String.valueOf(req.get("formCode")).toUpperCase();
@@ -86,18 +86,19 @@ public class LivePortalApiController {
         String wfType = String.valueOf(req.getOrDefault("workflowType", "STANDARD"));
         String minSec = String.valueOf(req.getOrDefault("minSecurityLevel", "INTERNAL"));
 
+        String schemaJson = objectMapper.writeValueAsString(Map.of("fields", List.of("title", "content")));
+        String stepsJson = objectMapper.writeValueAsString(List.of(Map.of("role", "DEPT_HEAD", "timeoutHours", 24)));
+
         Long formId = jdbc.queryForObject(
             "INSERT INTO approval_form_templates (category_id, company_code, form_code, form_name, workflow_type, schema_json, default_steps_json, min_security_level, created_by) " +
-            "VALUES (1, ?, ?, ?, ?, '{"fields":["title","content"]}'::jsonb, '[{"role":"DEPT_HEAD","timeoutHours":24}]'::jsonb, ?, ?) RETURNING form_id",
-            Long.class, company, formCode, formName, wfType, minSec, ctx.userId()
+            "VALUES (1, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?) RETURNING form_id",
+            Long.class, company, formCode, formName, wfType, schemaJson, stepsJson, minSec, ctx.userId()
         );
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", String.valueOf(formId), "ADMIN_MANAGE", "ALLOW");
         return Map.of("formId", formId, "companyCode", company, "formCode", formCode, "formName", formName, "workflowType", wfType, "minSecurityLevel", minSec);
     }
 
-    // =========================================================================
     // 2. 전자결재 문서 (목록 / 기안 / 승인·반려·대결·전결 / PDF 출력 / 전자서명)
-    // =========================================================================
     @GetMapping("/approvals/documents")
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "READ")
@@ -125,19 +126,19 @@ public class LivePortalApiController {
     @PostMapping("/approvals/documents")
     @Transactional
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "CREATE")
-    public Map<String, Object> draftDocument(AuthContext ctx, @RequestBody Map<String, Object> req) {
+    public Map<String, Object> draftDocument(AuthContext ctx, @RequestBody Map<String, Object> req) throws Exception {
         rlsAudit.applyRls(ctx.activeCompanyCode());
         Long formId = ((Number) req.get("formId")).longValue();
         String title = String.valueOf(req.get("title"));
         String content = String.valueOf(req.getOrDefault("content", ""));
         String secLevel = String.valueOf(req.getOrDefault("securityLevel", "INTERNAL"));
         String docNo = ctx.activeCompanyCode() + "-2026-" + String.format("%05d", (int) (System.currentTimeMillis() % 100000));
-        String safeJson = "{"content":" + quoteJson(content) + "}";
+        String payloadJson = objectMapper.writeValueAsString(Map.of("content", content));
 
         Long docId = jdbc.queryForObject(
             "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, current_step_order) " +
             "VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, ?, 'IN_PROGRESS', 1) RETURNING doc_id",
-            Long.class, docNo, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, safeJson, secLevel
+            Long.class, docNo, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, payloadJson, secLevel
         );
 
         jdbc.update(
@@ -154,9 +155,8 @@ public class LivePortalApiController {
         );
 
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), "CREATE", "ALLOW");
-        sendNotificationMailSilently("admin.kr@company.local", "[결재 요청] " + docNo + " " + title, "신규 결재 문서가 상신되었습니다.
-보안등급: " + secLevel + "
-내용: " + content);
+        String mailBody = "신규 결재 문서가 상신되었습니다.\n보안등급: " + secLevel + "\n내용: " + content;
+        sendNotificationMailSilently("admin.kr@company.local", "[결재 요청] " + docNo + " " + title, mailBody);
         return Map.of("docId", docId, "docNo", docNo, "status", "IN_PROGRESS");
     }
 
@@ -209,8 +209,8 @@ public class LivePortalApiController {
         );
 
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), action, "ALLOW");
-        sendNotificationMailSilently("admin.kr@company.local", "[결재 " + nextStatus + "] " + doc.get("doc_no"), "결재 처리 결과: " + stepStatus + "
-의견: " + comment);
+        String mailBody = "결재 처리 결과: " + stepStatus + "\n의견: " + comment;
+        sendNotificationMailSilently("admin.kr@company.local", "[결재 " + nextStatus + "] " + doc.get("doc_no"), mailBody);
         return Map.of("docId", docId, "status", nextStatus, "stepStatus", stepStatus);
     }
 
@@ -286,9 +286,7 @@ public class LivePortalApiController {
         return rows.isEmpty() ? Map.of("exists", false) : rows.get(0);
     }
 
-    // =========================================================================
     // 3. 게시판 (목록 + 관리자 동적 추가 + 게시글 CRUD + 비밀댓글 + 읽음확인)
-    // =========================================================================
     @GetMapping("/boards")
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "READ")
@@ -388,9 +386,7 @@ public class LivePortalApiController {
         return Map.of("read", true);
     }
 
-    // =========================================================================
     // 4. 이메일 (Mailpit 실제 SMTP 발송 + Mailpit REST API 실시간 받은편지함 조회)
-    // =========================================================================
     @GetMapping("/mail/inbox")
     @RequireGroupwareAuthz(resource = "MAIL", action = "READ")
     @SuppressWarnings("unchecked")
@@ -417,9 +413,7 @@ public class LivePortalApiController {
         return Map.of("sent", true, "provider", "mailpit-smtp");
     }
 
-    // =========================================================================
     // 5. 중앙 감사 로그 조회 (관리자 전용)
-    // =========================================================================
     @GetMapping("/admin/audit-logs")
     @RequireGroupwareAuthz(resource = "APPROVAL_FORM", action = "ADMIN_MANAGE")
     public List<Map<String, Object>> listAuditLogs(AuthContext ctx) {
@@ -438,10 +432,5 @@ public class LivePortalApiController {
             msg.setText(body);
             mailSender.send(msg);
         } catch (Exception ignored) {}
-    }
-
-    private String quoteJson(String s) {
-        return """ + s.replace("\", "\\").replace(""", "\"").replace("
-", "\n") + """;
     }
 }
