@@ -379,6 +379,30 @@ class SecurityRegressionIT {
         mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(internal(ceoKr()))).andExpect(status().isOk());
     }
 
+    // ---------------------------------------------------------------- 전자서명
+
+    @Test @Order(26)
+    void 전자서명은_검증된_이미지만_저장되고_본인_것만_조회된다() throws Exception {
+        String good = com.groupware.runtime.approval.SignatureImageValidatorTest.dataUrl("image/png",
+            com.groupware.runtime.approval.SignatureImageValidatorTest.image("png", 300, 120, true));
+        String blank = com.groupware.runtime.approval.SignatureImageValidatorTest.dataUrl("image/png",
+            com.groupware.runtime.approval.SignatureImageValidatorTest.image("png", 300, 120, false));
+
+        json(postJson("/approvals/signatures", Map.of("imageBase64", "javascript:alert(1)")).with(staffKr()), 400);
+        json(postJson("/approvals/signatures", Map.of("imageBase64", "data:image/svg+xml;base64,PHN2Zy8+")).with(staffKr()), 400);
+        json(postJson("/approvals/signatures", Map.of("imageBase64", blank)).with(staffKr()), 400);
+        json(postJson("/approvals/signatures", Map.of()).with(staffKr()), 400);
+
+        JsonNode saved = json(postJson("/approvals/signatures", Map.of("imageBase64", good)).with(staffKr()), 200);
+        assertThat(saved.get("sha256Checksum").asText()).hasSize(64);
+
+        JsonNode mine = json(get("/bff/v1/approvals/signatures/me").with(staffKr()), 200);
+        assertThat(mine.get("image_base64").asText()).isEqualTo(good);
+        assertThat(mine.get("mime_type").asText()).isEqualTo("image/png");
+        // 다른 사용자는 staff.kr 서명을 볼 수 없다 (본인 서명만 조회)
+        assertThat(json(get("/bff/v1/approvals/signatures/me").with(ceoKr()), 200).toString()).doesNotContain(good);
+    }
+
     // ---------------------------------------------------------------- DB 계층 RLS (앱 계정 직접 접속)
 
     @Test @Order(30)

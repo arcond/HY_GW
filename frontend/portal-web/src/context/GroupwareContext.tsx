@@ -121,7 +121,8 @@ interface GroupwareContextValue {
   userId: string;
   userName: string;
   signatureDataUrl: string | null;
-  setSignatureDataUrl: (url: string | null) => void;
+  /** 서버 검증(PNG/JPEG, 512KB, 빈 서명 거부)을 통과해 저장되면 true */
+  setSignatureDataUrl: (url: string | null) => Promise<boolean>;
   formatUtcToLocal: (utcIso: string) => string;
 
   forms: ApprovalFormTemplate[];
@@ -356,10 +357,17 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     } catch { return utcIso; }
   };
 
-  const setSignatureDataUrl = (url: string | null) => {
-    setSignatureDataUrlState(url);
-    if (url) {
-      void api("/approvals/signatures", { method: "POST", body: JSON.stringify({ imageBase64: url }) });
+  const setSignatureDataUrl = async (url: string | null): Promise<boolean> => {
+    if (!url) {
+      setSignatureDataUrlState(null);
+      return true;
+    }
+    try {
+      await api("/approvals/signatures", { method: "POST", body: JSON.stringify({ imageBase64: url }) });
+      setSignatureDataUrlState(url); // 서버가 받아들인 경우에만 화면에 반영
+      return true;
+    } catch {
+      return false;
     }
   };
 
