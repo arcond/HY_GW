@@ -1,0 +1,19 @@
+server:
+  port: 8080
+
+spring:
+  application:
+    name: global-groupware-live-runtime
+  datasource:
+    url: "${SPRING_DATASOURCE_URL:jdbc:postgresql://postgres:5432/groupware}"
+    username: "${SPRING_DATASOURCE_USERNAME:gw_app_user}"
+    password: "${SPRING_DATASOURCE_PASSWORD:gw_dev_password}"
+  mail:
+    host: "${SPRING_MAIL_HOST:mailpit}"
+    port: "${SPRING_MAIL_PORT:1025}"
+  jackson:
+    time-zone: UTC
+
+groupware:
+  mailpit:
+    api-url: "${MAILPIT_API_URL:http://mailpit:8025/api/v1}"

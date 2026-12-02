@@ -5,7 +5,7 @@ import { SecurityLevel, useGroupware } from "../context/GroupwareContext";
 export const ApprovalPage: React.FC = () => {
   const {
     activeCompany, activeRole, internalNetwork, userName,
-    forms, documents, draftDocument, decideDocument,
+    forms, documents, draftDocument, decideDocument, downloadApprovalPdf,
     signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
   } = useGroupware();
 
@@ -36,7 +36,8 @@ export const ApprovalPage: React.FC = () => {
     e.preventDefault();
     const form = availableForms.find((f) => f.formId === selectedFormId) ?? availableForms[0];
     if (!draftTitle.trim() || !form) return;
-    draftDocument({
+    void draftDocument({
+      formId: form.formId,
       companyCode: activeCompany,
       deptName: `${activeCompany} 사업부`,
       formName: form.formName,
@@ -60,7 +61,7 @@ export const ApprovalPage: React.FC = () => {
       alert("[ABAC 차단] 사외망 환경에서는 내부/대외비 결재 문서 PDF 다운로드가 차단됩니다.");
       return;
     }
-    window.print();
+    void downloadApprovalPdf(selectedDoc.docId, selectedDoc.docNo);
   };
 
   // 전자서명 캔버스 드로잉

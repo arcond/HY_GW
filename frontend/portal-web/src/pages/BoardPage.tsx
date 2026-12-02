@@ -5,7 +5,7 @@ import { SecurityLevel, useGroupware } from "../context/GroupwareContext";
 export const BoardPage: React.FC = () => {
   const {
     activeCompany, internalNetwork, userName,
-    boards, posts, addPost, addComment, markPostRead, formatUtcToLocal,
+    boards, posts, loadBoardPosts, addPost, addComment, markPostRead, formatUtcToLocal,
   } = useGroupware();
 
   const visibleBoards = boards.filter((b) => b.companyCode === "ALL" || b.companyCode === activeCompany);
@@ -67,7 +67,7 @@ export const BoardPage: React.FC = () => {
           <div
             key={b.boardId}
             className={`list-item ${currentBoard?.boardId === b.boardId ? "active" : ""}`}
-            onClick={() => { setSelectedBoardId(b.boardId); setSelectedPostId(null); setWriting(false); }}
+            onClick={() => { setSelectedBoardId(b.boardId); setSelectedPostId(null); setWriting(false); void loadBoardPosts(b.boardId); }}
           >
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
               <strong style={{ fontSize: 13 }}>{b.boardName}</strong>

@@ -10,6 +10,7 @@ import { AdminPage } from "./pages/AdminPage";
 
 const PortalApp: React.FC = () => {
   const {
+    backendConnected,
     activeCompany, setActiveCompany,
     activeRole, setActiveRole,
     internalNetwork, setInternalNetwork,
@@ -74,6 +75,7 @@ const PortalApp: React.FC = () => {
           <div className="topbar-left">
             <span className="topbar-title">{pageTitles[activeTab]}</span>
             <span className="badge badge-blue">{activeCompany} 법인</span>
+            <span className={`badge ${backendConnected ? "badge-green" : "badge-red"}`}>{backendConnected ? "● LIVE DB + Mailpit 연동됨" : "○ 백엔드 미연결 (docker compose up --build 필요)"}</span>
           </div>
           <div className="topbar-controls">
             <div className="control-chip">

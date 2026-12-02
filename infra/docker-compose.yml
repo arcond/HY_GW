@@ -11,6 +11,11 @@ services:
       - "5432:5432"
     volumes:
       - ./db:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gw_app_user -d groupware"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
 
   redis:
     image: redis:7-alpine
@@ -37,3 +42,24 @@ services:
     ports:
       - "1025:1025"
       - "8025:8025"
+
+  # 실제 Spring Boot 3.4 백엔드 (PostgreSQL RLS + Mailpit SMTP/REST + common-authz 연동)
+  backend:
+    build:
+      context: ..
+      dockerfile: infra/Dockerfile.backend
+    container_name: gw-backend
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mailpit:
+        condition: service_started
+    environment:
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/groupware
+      SPRING_DATASOURCE_USERNAME: gw_app_user
+      SPRING_DATASOURCE_PASSWORD: gw_dev_password
+      SPRING_MAIL_HOST: mailpit
+      SPRING_MAIL_PORT: 1025
+      MAILPIT_API_URL: http://mailpit:8025/api/v1
+    ports:
+      - "8080:8080"
