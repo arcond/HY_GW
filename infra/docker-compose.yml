@@ -80,5 +80,12 @@ services:
       # 로컬 개발: Docker 호스트(Vite 프록시)에서 들어오는 접속을 사내망으로 간주
       GROUPWARE_INTERNAL_NETWORKS: "${GROUPWARE_INTERNAL_NETWORKS:-127.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
       GROUPWARE_TRUSTED_PROXIES: "${GROUPWARE_TRUSTED_PROXIES:-}"
+      # 게시판 첨부파일 저장 위치 (아래 named volume, 컨테이너 재생성 후에도 유지)
+      GROUPWARE_BOARD_FILES_ROOT: /var/lib/groupware/board-files
+    volumes:
+      - gw-board-files:/var/lib/groupware/board-files
     ports:
       - "127.0.0.1:8080:8080"
+
+volumes:
+  gw-board-files:

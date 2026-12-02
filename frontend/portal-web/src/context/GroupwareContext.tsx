@@ -61,6 +61,14 @@ export interface BoardComment {
   createdAtUtc: string;
 }
 
+/** 게시글 첨부 메타데이터 (파일 내용은 다운로드 API에서 서버가 권한을 다시 판정한 뒤 내려준다) */
+export interface BoardAttachment {
+  fileId: number;
+  name: string;
+  sizeBytes: number;
+  securityLevel: SecurityLevel;
+}
+
 export interface BoardPost {
   postId: number;
   boardId: number;
@@ -70,7 +78,7 @@ export interface BoardPost {
   content: string;
   securityLevel: SecurityLevel;
   isPinned: boolean;
-  attachmentName?: string;
+  attachments: BoardAttachment[];
   readByUsers: string[];
   readCount?: number;
   comments: BoardComment[];
@@ -127,7 +135,8 @@ interface GroupwareContextValue {
   addBoard: (b: Omit<BoardMaster, "boardId">) => Promise<void>;
   posts: BoardPost[];
   loadBoardPosts: (boardId: number) => Promise<void>;
-  addPost: (p: Omit<BoardPost, "postId" | "readByUsers" | "comments" | "createdAtUtc">) => Promise<void>;
+  addPost: (p: Omit<BoardPost, "postId" | "readByUsers" | "comments" | "createdAtUtc" | "attachments">, file?: File) => Promise<void>;
+  downloadAttachment: (fileId: number, name: string) => Promise<void>;
   addComment: (postId: number, content: string, isSecret: boolean) => Promise<void>;
   markPostRead: (postId: number) => Promise<void>;
 
@@ -308,6 +317,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const mapPosts = (rows: Record<string, unknown>[]): BoardPost[] =>
     rows.map((p) => {
       const rawComments = (Array.isArray(p.comments) ? p.comments : []) as Record<string, unknown>[];
+      const rawAttachments = (Array.isArray(p.attachments) ? p.attachments : []) as Record<string, unknown>[];
       return {
         postId: Number(p.post_id),
         boardId: Number(p.board_id),
@@ -317,6 +327,12 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         content: String(p.content_html || ""),
         securityLevel: String(p.security_level) as SecurityLevel,
         isPinned: Boolean(p.is_pinned),
+        attachments: rawAttachments.map((a) => ({
+          fileId: Number(a.file_id),
+          name: String(a.original_name),
+          sizeBytes: Number(a.file_size_bytes || 0),
+          securityLevel: String(a.security_level) as SecurityLevel,
+        })),
         readByUsers: [],
         readCount: Number(p.readCount || 0),
         createdAtUtc: String(p.created_at_utc),
@@ -398,9 +414,39 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setPosts(mapPosts(rows));
   };
 
-  const addPost = async (p: Omit<BoardPost, "postId" | "readByUsers" | "comments" | "createdAtUtc">) => {
-    await api(`/boards/${p.boardId}/posts`, { method: "POST", body: JSON.stringify(p) });
+  const addPost = async (p: Omit<BoardPost, "postId" | "readByUsers" | "comments" | "createdAtUtc" | "attachments">, file?: File) => {
+    const created = await api<{ postId: number }>(`/boards/${p.boardId}/posts`, { method: "POST", body: JSON.stringify(p) });
+    if (file) {
+      // 멀티파트 업로드: Content-Type은 브라우저가 boundary와 함께 정하도록 비워 둔다 (CSRF·법인 헤더만 전달)
+      const headers = requestHeaders("POST");
+      delete headers["Content-Type"];
+      const form = new FormData();
+      form.append("file", file);
+      const res = await fetch(`/bff/v1/boards/posts/${created.postId}/attachments`, {
+        method: "POST", credentials: "same-origin", headers, body: form,
+      });
+      if (!res.ok) {
+        alert(`게시글은 등록됐지만 첨부파일 업로드가 거부되었습니다 (${res.status}). 허용 형식·20MB 이하인지 확인하세요.`);
+      }
+    }
     await loadBoardPosts(p.boardId);
+  };
+
+  const downloadAttachment = async (fileId: number, name: string) => {
+    const res = await fetch(`/bff/v1/boards/attachments/${fileId}`, { credentials: "same-origin", headers: requestHeaders("GET") });
+    if (!res.ok) {
+      alert(res.status === 403
+        ? "[서버 ABAC 차단] 사외망이거나 열람 조건(대외비: 정규직 + 사내망)을 만족하지 않아 다운로드가 거부되었습니다."
+        : `첨부파일을 내려받을 수 없습니다 (${res.status}).`);
+      return;
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(url);
   };
 
   const addComment = async (postId: number, content: string, isSecret: boolean) => {
@@ -432,7 +478,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       internalNetwork, logout, userId, userName,
       signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
       forms, addApprovalForm, documents, draftDocument, decideDocument, downloadApprovalPdf,
-      boards, addBoard, posts, loadBoardPosts, addPost, addComment, markPostRead,
+      boards, addBoard, posts, loadBoardPosts, addPost, downloadAttachment, addComment, markPostRead,
       mails, sendMail,
     }}>
       {children}
