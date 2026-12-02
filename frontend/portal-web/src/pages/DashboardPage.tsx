@@ -5,10 +5,10 @@ interface Props { onNavigate: (tab: string) => void; }
 
 /** [포털 메인 대시보드] — 활성 법인(company_code) 기준으로 모든 KPI·문서·공지를 실시간 격리 표시 */
 export const DashboardPage: React.FC<Props> = ({ onNavigate }) => {
-  const { activeCompany, activeRole, internalNetwork, documents, posts, mails, formatUtcToLocal } = useGroupware();
+  const { activeCompany, activeRole, internalNetwork, documents, approvalCounts, posts, mails, formatUtcToLocal } = useGroupware();
 
+  // 서버가 내려주는 문서는 본인이 관여한 문서뿐이다 (기안·결재·합의·참조)
   const companyDocs = documents.filter((d) => d.companyCode === activeCompany);
-  const pendingDocs = companyDocs.filter((d) => d.status === "IN_PROGRESS");
   const companyPosts = posts.filter((p) => p.companyCode === "ALL" || p.companyCode === activeCompany);
   const unreadMails = mails.filter((m) => m.folder === "INBOX" && !m.isRead);
 
@@ -17,8 +17,8 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate }) => {
       <div className="grid-4">
         <div className="card" style={{ cursor: "pointer" }} onClick={() => onNavigate("approval")}>
           <div className="kpi-label">결재 대기 문서 ({activeCompany})</div>
-          <div className="kpi-value" style={{ color: "#2563eb" }}>{pendingDocs.length}건</div>
-          <div className="kpi-sub">전체 {companyDocs.length}건 중 진행 중</div>
+          <div className="kpi-value" style={{ color: "#2563eb" }}>{approvalCounts.todo}건</div>
+          <div className="kpi-sub">결재 예정 {approvalCounts.upcoming}건 · 안 읽은 참조 {approvalCounts.referenceUnread}건</div>
         </div>
         <div className="card" style={{ cursor: "pointer" }} onClick={() => onNavigate("mail")}>
           <div className="kpi-label">안 읽은 메일 (M365 / Mailpit)</div>
@@ -45,7 +45,7 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate }) => {
       <div className="grid-2">
         <div className="card">
           <div className="card-header">
-            <span className="card-title">최근 전자결재 ({activeCompany} 법인)</span>
+            <span className="card-title">내 최근 전자결재 ({activeCompany} 법인)</span>
             <button className="btn btn-sm" onClick={() => onNavigate("approval")}>전체 보기</button>
           </div>
           {companyDocs.length === 0 ? (
