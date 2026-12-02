@@ -20,12 +20,13 @@ const PortalApp: React.FC = () => {
     backendConnected,
     activeCompany, setActiveCompany, allowedCompanies,
     activeRole, internalNetwork, userId, logout,
-    documents, mails,
+    approvalCounts, mails,
   } = useGroupware();
 
   const [activeTab, setActiveTab] = useState<string>("dashboard");
 
-  const pendingCount = documents.filter((d) => d.companyCode === activeCompany && d.status === "IN_PROGRESS").length;
+  // 내 차례인 결재·합의 건수 (서버 문서함 기준)
+  const pendingCount = approvalCounts.todo;
   const unreadMailCount = mails.filter((m) => m.folder === "INBOX" && !m.isRead).length;
 
   const pageTitles: Record<string, string> = {

@@ -253,6 +253,134 @@ class SecurityRegressionIT {
         return out;
     }
 
+    // ---------------------------------------------------------------- 합의·참조·문서함
+
+    private JsonNode box(String box, RequestPostProcessor who) throws Exception {
+        return json(get("/bff/v1/approvals/documents").param("box", box).with(who), 200);
+    }
+
+    private static boolean contains(JsonNode docs, long docId) {
+        for (JsonNode d : docs) if (d.get("doc_id").asLong() == docId) return true;
+        return false;
+    }
+
+    private JsonNode decide(long docId, String type, RequestPostProcessor who, int expected) throws Exception {
+        return json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", type)).with(internal(who)), expected);
+    }
+
+    @Test @Order(17)
+    void 양식의_합의는_결재_뒤에_진행되고_합의가_남으면_전결할수_없다() throws Exception {
+        // 운영 그룹웨어처럼 "부서장 결재 → 법인장 합의" 순서의 양식 (KR, STANDARD)
+        try (Connection c = ownerConnection(); Statement st = c.createStatement()) {
+            st.executeUpdate("INSERT INTO approval_form_templates (category_id, company_code, form_code, form_name, workflow_type, schema_json, default_steps_json, min_security_level, created_by) " +
+                "VALUES (1, 'KR', 'KR_AGREEMENT_TEST', '합의 테스트', 'STANDARD', '{\"fields\":[\"title\",\"content\"]}', " +
+                "'[{\"role\":\"DEPT_HEAD\"},{\"type\":\"AGREEMENT\",\"role\":\"ENTITY_HEAD\"}]', 'INTERNAL', 'SYSTEM')");
+        }
+        long formId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "KR_AGREEMENT_TEST");
+        long docId = json(postJson("/approvals/documents", Map.of("formId", formId, "title", "agree-doc")).with(staffKr()), 200)
+            .get("docId").asLong();
+        JsonNode steps = findDoc(box("DRAFTED", staffKr()), docId).get("steps");
+        assertThat(steps.get(0).get("step_type").asText()).isEqualTo("APPROVAL");
+        assertThat(steps.get(0).get("approver_user_id").asText()).isEqualTo("admin.kr");
+        assertThat(steps.get(1).get("step_type").asText()).isEqualTo("AGREEMENT");
+        assertThat(steps.get(1).get("approver_user_id").asText()).isEqualTo("ceo.kr");
+
+        // 문서함: 1단계 결재자는 결재 대기, 합의자는 결재 예정
+        assertThat(contains(box("TODO", adminKr()), docId)).isTrue();
+        assertThat(contains(box("UPCOMING", ceoKr()), docId)).isTrue();
+        assertThat(contains(box("TODO", ceoKr()), docId)).isFalse();
+
+        // 뒤에 합의가 남아 있으면 결재자가 전결로 끝낼 수 없다
+        decide(docId, "ARBITRARY", adminKr(), 403);
+
+        org.mockito.Mockito.clearInvocations(mailer);
+        decide(docId, "APPROVE", adminKr(), 200);
+        List<String[]> mails = sentMails();
+        assertThat(mails).hasSize(1);
+        assertThat(mails.get(0)[0]).isEqualTo("ceo.kr@company.local");
+        assertThat(mails.get(0)[1]).startsWith("[합의 요청]");
+        assertThat(contains(box("DECIDED", adminKr()), docId)).isTrue();
+        assertThat(contains(box("TODO", ceoKr()), docId)).isTrue();
+
+        // 합의 단계는 전결 불가, 합의하면 문서 완료
+        decide(docId, "ARBITRARY", ceoKr(), 400);
+        assertThat(decide(docId, "APPROVE", ceoKr(), 200).get("status").asText()).isEqualTo("APPROVED");
+        JsonNode done = findDoc(box("DRAFTED", staffKr()), docId);
+        assertThat(done.get("status").asText()).isEqualTo("APPROVED");
+        assertThat(done.get("steps").get(1).get("decision_status").asText()).isEqualTo("AGREED");
+    }
+
+    @Test @Order(18)
+    void 기안자는_같은법인_재직자만_합의자로_추가하고_합의_반대는_반려된다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        // 타 법인 사용자·본인·이미 결재자인 사람·형식 오류는 거부
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "x", "agreementUserIds", List.of("staff.vn"))).with(staffKr()), 422);
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "x", "agreementUserIds", List.of("staff.kr"))).with(staffKr()), 400);
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "x", "agreementUserIds", List.of("admin.kr"))).with(staffKr()), 400);
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "x", "agreementUserIds", "ceo.kr")).with(staffKr()), 400);
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "x",
+            "agreementUserIds", List.of("ceo.kr"), "referenceUserIds", List.of("ceo.kr"))).with(staffKr()), 400);
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "x", "referenceUserIds", List.of("staff.vn"))).with(staffKr()), 422);
+
+        // 추가 합의는 양식 결재선(부서장) 뒤에 붙는다
+        long docId = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "leave-agree",
+            "agreementUserIds", List.of("ceo.kr"))).with(staffKr()), 200).get("docId").asLong();
+        JsonNode steps = findDoc(box("DRAFTED", staffKr()), docId).get("steps");
+        assertThat(steps).hasSize(2);
+        assertThat(steps.get(1).get("step_type").asText()).isEqualTo("AGREEMENT");
+        assertThat(steps.get(1).get("approver_user_id").asText()).isEqualTo("ceo.kr");
+
+        decide(docId, "APPROVE", adminKr(), 200);
+        org.mockito.Mockito.clearInvocations(mailer);
+        assertThat(decide(docId, "REJECT", ceoKr(), 200).get("stepStatus").asText()).isEqualTo("DISAGREED");
+        JsonNode done = findDoc(box("DRAFTED", staffKr()), docId);
+        assertThat(done.get("status").asText()).isEqualTo("REJECTED");
+        assertThat(sentMails()).extracting(m -> m[0]).containsExactly("staff.kr@company.local");
+    }
+
+    @Test @Order(19)
+    void 문서함은_관여한_문서만_보이고_참조자는_열람만_한다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        json(get("/bff/v1/approvals/documents").param("box", "EVERYTHING").with(staffKr()), 400);
+
+        // 같은 법인이라도 관여하지 않은 문서는 목록에 나오지 않는다
+        long privateDoc = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "private-leave")).with(staffKr()), 200)
+            .get("docId").asLong();
+        assertThat(contains(box("ALL", ceoKr()), privateDoc)).isFalse();
+        assertThat(contains(box("ALL", staffVn()), privateDoc)).isFalse();
+
+        // 참조자: 참조 문서함에 보이고 알림을 받지만 결재는 못 한다. 열면 읽음 처리
+        long before = json(get("/bff/v1/approvals/inbox/counts").with(ceoKr()), 200).get("referenceUnread").asLong();
+        org.mockito.Mockito.clearInvocations(mailer);
+        long refDoc = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "ref-leave",
+            "referenceUserIds", List.of("ceo.kr"))).with(staffKr()), 200).get("docId").asLong();
+        assertThat(sentMails()).extracting(m -> m[0] + "|" + m[1].substring(0, 7))
+            .containsExactlyInAnyOrder("admin.kr@company.local|[결재 요청]", "ceo.kr@company.local|[결재 참조]");
+        assertThat(contains(box("REFERENCE", ceoKr()), refDoc)).isTrue();
+        assertThat(contains(box("TODO", ceoKr()), refDoc)).isFalse();
+        assertThat(json(get("/bff/v1/approvals/inbox/counts").with(ceoKr()), 200).get("referenceUnread").asLong()).isEqualTo(before + 1);
+        decide(refDoc, "APPROVE", ceoKr(), 403);
+
+        assertThat(json(postJson("/approvals/documents/" + refDoc + "/read", Map.of()).with(ceoKr()), 200).get("updated").asInt()).isEqualTo(1);
+        assertThat(json(postJson("/approvals/documents/" + refDoc + "/read", Map.of()).with(ceoKr()), 200).get("updated").asInt()).isZero();
+        // 참조자가 아닌 사람의 읽음 요청은 아무 행도 바꾸지 않는다
+        assertThat(json(postJson("/approvals/documents/" + refDoc + "/read", Map.of()).with(adminKr()), 200).get("updated").asInt()).isZero();
+        assertThat(json(get("/bff/v1/approvals/inbox/counts").with(ceoKr()), 200).get("referenceUnread").asLong()).isEqualTo(before);
+        // 참조 행은 결재 순서에 끼지 않는다: 부서장 승인 한 번으로 완료
+        assertThat(decide(refDoc, "APPROVE", adminKr(), 200).get("status").asText()).isEqualTo("APPROVED");
+
+        // 대외비 문서는 관여자라도 사외망이면 목록에서 제목·내용이 가려진다
+        long capexId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "CAPEX_APPROVAL");
+        long secretDoc = json(postJson("/approvals/documents", Map.of("formId", capexId, "title", "secret-list-title",
+            "content", "secret-body", "securityLevel", "CONFIDENTIAL")).with(staffKr()), 200).get("docId").asLong();
+        JsonNode outside = findDoc(box("DRAFTED", staffKr()), secretDoc);
+        assertThat(outside.get("masked").asBoolean()).isTrue();
+        assertThat(outside.toString()).doesNotContain("secret-list-title").doesNotContain("secret-body");
+        JsonNode inside = findDoc(box("DRAFTED", internal(staffKr())), secretDoc);
+        assertThat(inside.get("masked").asBoolean()).isFalse();
+        assertThat(inside.get("title").asText()).isEqualTo("secret-list-title");
+    }
+
     @Test @Order(11)
     void 부서장_본인의_기안은_법인장으로_상향되고_자기결재가_없다() throws Exception {
         long leaveId = formId(json(get("/bff/v1/approvals/forms").with(adminKr()), 200), "LEAVE_REQ");

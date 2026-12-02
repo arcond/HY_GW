@@ -15,12 +15,18 @@ export interface ApprovalFormTemplate {
   defaultLineRoles: string[];
 }
 
+/** 결재선 행 유형: 결재, 합의, 참조(순서 없음) */
+export type ApprovalStepType = "APPROVAL" | "AGREEMENT" | "REFERENCE";
+
 export interface ApprovalStep {
   stepOrder: number;
   approverId: string;
   approverName: string;
   role: string;
-  decisionStatus: "PENDING" | "APPROVED" | "REJECTED" | "DELEGATED" | "ARBITRARY_APPROVED";
+  stepType: ApprovalStepType;
+  /** 참조 행은 UNREAD/READ, 합의 행은 AGREED/DISAGREED 를 쓴다 */
+  decisionStatus: "PENDING" | "APPROVED" | "REJECTED" | "DELEGATED" | "ARBITRARY_APPROVED"
+    | "AGREED" | "DISAGREED" | "UNREAD" | "READ";
   actedBy?: string;
   comment?: string;
   decidedAtUtc?: string;
@@ -40,6 +46,26 @@ export interface ApprovalDocument {
   currentStepOrder: number;
   steps: ApprovalStep[];
   createdAtUtc: string;
+  /** 서버가 대외비 조건 밖이라 제목·내용을 가린 문서 */
+  masked: boolean;
+}
+
+/** 결재 문서함 (서버 box 파라미터와 같은 값) */
+export type ApprovalBox = "TODO" | "UPCOMING" | "DRAFTED" | "DECIDED" | "REFERENCE" | "ALL";
+
+export interface ApprovalCounts {
+  todo: number;
+  upcoming: number;
+  referenceUnread: number;
+  draftedInProgress: number;
+}
+
+/** 합의자·참조자로 고를 수 있는 같은 법인 재직자 */
+export interface ApprovalParticipant {
+  userId: string;
+  fullName: string;
+  deptName: string;
+  positionRole: string;
 }
 
 export interface BoardMaster {
@@ -128,7 +154,11 @@ interface GroupwareContextValue {
   forms: ApprovalFormTemplate[];
   addApprovalForm: (f: Omit<ApprovalFormTemplate, "formId">) => Promise<void>;
   documents: ApprovalDocument[];
-  draftDocument: (d: Omit<ApprovalDocument, "docId" | "docNo" | "status" | "currentStepOrder" | "createdAtUtc"> & { formId?: number }) => Promise<void>;
+  draftDocument: (d: DraftRequest) => Promise<boolean>;
+  approvalCounts: ApprovalCounts;
+  loadApprovalBox: (box: ApprovalBox) => Promise<ApprovalDocument[]>;
+  loadParticipants: () => Promise<ApprovalParticipant[]>;
+  markReferenceRead: (docId: number) => Promise<void>;
   decideDocument: (docId: number, action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY", comment: string) => Promise<void>;
   downloadApprovalPdf: (docId: number, docNo: string) => Promise<void>;
 
@@ -144,6 +174,54 @@ interface GroupwareContextValue {
   mails: MailItem[];
   sendMail: (to: string, subject: string, body: string) => Promise<void>;
 }
+
+/** 기안 요청: 결재자는 서버가 계산하고, 기안자는 합의자·참조자만 추가한다 */
+export interface DraftRequest {
+  formId: number;
+  title: string;
+  content: string;
+  securityLevel: SecurityLevel;
+  agreementUserIds: string[];
+  referenceUserIds: string[];
+}
+
+const EMPTY_COUNTS: ApprovalCounts = { todo: 0, upcoming: 0, referenceUnread: 0, draftedInProgress: 0 };
+
+/** 서버 문서 행 → 화면 모델 */
+const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
+  let contentText = "";
+  try {
+    const parsed = JSON.parse(String(d.payload_json || "{}"));
+    contentText = parsed.content || "";
+  } catch { contentText = ""; }
+  const rawSteps = (Array.isArray(d.steps) ? d.steps : []) as Record<string, unknown>[];
+  return {
+    docId: Number(d.doc_id),
+    docNo: String(d.doc_no),
+    companyCode: String(d.company_code) as CompanyCode,
+    deptName: String(d.dept_id),
+    formName: String(d.form_name),
+    drafterName: String(d.drafter_user_id),
+    title: String(d.title),
+    content: contentText,
+    securityLevel: String(d.security_level) as SecurityLevel,
+    status: String(d.status) as ApprovalDocument["status"],
+    currentStepOrder: Number(d.current_step_order),
+    createdAtUtc: String(d.created_at_utc),
+    masked: Boolean(d.masked),
+    steps: rawSteps.map((s) => ({
+      stepOrder: Number(s.step_order),
+      approverId: String(s.approver_user_id),
+      approverName: String(s.approver_user_id),
+      role: String(s.step_type),
+      stepType: (String(s.step_type || "APPROVAL") as ApprovalStepType),
+      decisionStatus: String(s.decision_status) as ApprovalStep["decisionStatus"],
+      actedBy: s.acted_by_user_id ? String(s.acted_by_user_id) : undefined,
+      comment: s.comment ? String(s.comment) : undefined,
+      decidedAtUtc: s.decided_at_utc ? String(s.decided_at_utc) : undefined,
+    })),
+  };
+};
 
 const COMPANY_TZ: Record<CompanyCode, string> = {
   KR: "Asia/Seoul",
@@ -180,6 +258,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const [forms, setForms] = useState<ApprovalFormTemplate[]>([]);
   const [documents, setDocuments] = useState<ApprovalDocument[]>([]);
+  const [approvalCounts, setApprovalCounts] = useState<ApprovalCounts>(EMPTY_COUNTS);
   const [boards, setBoards] = useState<BoardMaster[]>([]);
   const [posts, setPosts] = useState<BoardPost[]>([]);
   const [mails, setMails] = useState<MailItem[]>([]);
@@ -219,9 +298,10 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       setBackendConnected(true);
       setCurrentUser(await api<CurrentUser>("/me"));
 
-      const [formRows, docRows, boardRows, mailRows, sigRow] = await Promise.all([
+      const [formRows, docRows, counts, boardRows, mailRows, sigRow] = await Promise.all([
         api<Record<string, unknown>[]>("/approvals/forms"),
-        api<Record<string, unknown>[]>("/approvals/documents"),
+        api<Record<string, unknown>[]>("/approvals/documents?box=ALL"),
+        api<ApprovalCounts>("/approvals/inbox/counts"),
         api<Record<string, unknown>[]>("/boards"),
         api<Record<string, unknown>[]>("/mail/inbox"),
         api<Record<string, unknown>>("/approvals/signatures/me"),
@@ -239,38 +319,8 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         defaultLineRoles: ["DEPT_HEAD", "ENTITY_HEAD"],
       })));
 
-      setDocuments(docRows.map((d) => {
-        let contentText = "";
-        try {
-          const parsed = JSON.parse(String(d.payload_json || "{}"));
-          contentText = parsed.content || String(d.payload_json || "");
-        } catch { contentText = String(d.payload_json || ""); }
-        const rawSteps = (Array.isArray(d.steps) ? d.steps : []) as Record<string, unknown>[];
-        return {
-          docId: Number(d.doc_id),
-          docNo: String(d.doc_no),
-          companyCode: String(d.company_code) as CompanyCode,
-          deptName: String(d.dept_id),
-          formName: String(d.form_name),
-          drafterName: String(d.drafter_user_id),
-          title: String(d.title),
-          content: contentText,
-          securityLevel: String(d.security_level) as SecurityLevel,
-          status: String(d.status) as ApprovalDocument["status"],
-          currentStepOrder: Number(d.current_step_order),
-          createdAtUtc: String(d.created_at_utc),
-          steps: rawSteps.map((s) => ({
-            stepOrder: Number(s.step_order),
-            approverId: String(s.approver_user_id),
-            approverName: String(s.approver_user_id),
-            role: String(s.step_type),
-            decisionStatus: String(s.decision_status) as ApprovalStep["decisionStatus"],
-            actedBy: s.acted_by_user_id ? String(s.acted_by_user_id) : undefined,
-            comment: s.comment ? String(s.comment) : undefined,
-            decidedAtUtc: s.decided_at_utc ? String(s.decided_at_utc) : undefined,
-          })),
-        };
-      }));
+      setDocuments(docRows.map(mapDocument));
+      setApprovalCounts(counts);
 
       const mappedBoards: BoardMaster[] = boardRows.map((b) => ({
         boardId: Number(b.board_id),
@@ -376,24 +426,54 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     await refreshAll();
   };
 
-  const draftDocument = async (d: Omit<ApprovalDocument, "docId" | "docNo" | "status" | "currentStepOrder" | "createdAtUtc"> & { formId?: number }) => {
-    await api("/approvals/documents", {
-      method: "POST",
-      body: JSON.stringify({
-        formId: d.formId ?? forms[0]?.formId ?? 1,
-        title: d.title,
-        content: d.content,
-        securityLevel: d.securityLevel,
-      }),
-    });
+  const draftDocument = async (d: DraftRequest): Promise<boolean> => {
+    try {
+      await api("/approvals/documents", {
+        method: "POST",
+        body: JSON.stringify({
+          formId: d.formId,
+          title: d.title,
+          content: d.content,
+          securityLevel: d.securityLevel,
+          agreementUserIds: d.agreementUserIds,
+          referenceUserIds: d.referenceUserIds,
+        }),
+      });
+    } catch (e) {
+      alert(`기안이 거부되었습니다: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
     await refreshAll();
+    return true;
   };
 
+  // 화면 effect 의존성으로 쓰이므로 참조가 바뀌지 않게 메모이즈한다 (무한 재조회 방지)
+  const loadApprovalBox = useCallback(async (box: ApprovalBox) =>
+    (await api<Record<string, unknown>[]>(`/approvals/documents?box=${box}`)).map(mapDocument), [api]);
+
+  const loadParticipants = useCallback(async () =>
+    (await api<Record<string, unknown>[]>("/approvals/participants")).map((r) => ({
+      userId: String(r.user_id),
+      fullName: String(r.full_name || r.user_id),
+      deptName: String(r.dept_name || r.dept_id || ""),
+      positionRole: String(r.position_role || ""),
+    })), [api]);
+
+  const markReferenceRead = useCallback(async (docId: number) => {
+    await api(`/approvals/documents/${docId}/read`, { method: "POST" });
+    setApprovalCounts(await api<ApprovalCounts>("/approvals/inbox/counts"));
+  }, [api]);
+
   const decideDocument = async (docId: number, action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY", comment: string) => {
-    await api(`/approvals/documents/${docId}/decision`, {
-      method: "POST",
-      body: JSON.stringify({ decisionType: action, comment }),
-    });
+    try {
+      await api(`/approvals/documents/${docId}/decision`, {
+        method: "POST",
+        body: JSON.stringify({ decisionType: action, comment }),
+      });
+    } catch (e) {
+      // 결재 차례·전결 가능 여부는 서버가 판정한다 (403/400/409)
+      alert(`처리가 거부되었습니다: ${e instanceof Error ? e.message : String(e)}`);
+    }
     await refreshAll();
   };
 
@@ -486,6 +566,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       internalNetwork, logout, userId, userName,
       signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
       forms, addApprovalForm, documents, draftDocument, decideDocument, downloadApprovalPdf,
+      approvalCounts, loadApprovalBox, loadParticipants, markReferenceRead,
       boards, addBoard, posts, loadBoardPosts, addPost, downloadAttachment, addComment, markPostRead,
       mails, sendMail,
     }}>
