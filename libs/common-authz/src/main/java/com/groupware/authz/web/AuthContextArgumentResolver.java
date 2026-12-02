@@ -77,7 +77,8 @@ public class AuthContextArgumentResolver implements HandlerMethodArgumentResolve
 
         Set<String> roles = new HashSet<>();
         roles.add(DEFAULT_ROLE);
-        roles.addAll(idpRoles(claims));
+        roles.addAll(scopedIdpRoles(idpRoles(claims), activeCompany));
+        // 직책 역할(DEPT_HEAD, ENTITY_HEAD, HR_ADMIN 등)은 ERP 겸직 배정에서 "활성 법인" 것만 부여
         roles.addAll(profile.rolesByCompany().getOrDefault(activeCompany, Set.of()));
 
         ClientNetworkResolver.ClientNetwork net = networkResolver.resolve(req);
@@ -123,6 +124,35 @@ public class AuthContextArgumentResolver implements HandlerMethodArgumentResolve
             addAll(roles, realmAccess.get("roles"));
         }
         return roles;
+    }
+
+    /** IdP 역할 중 법인과 무관하게 전 그룹에 적용되는 역할 (그룹 시스템 관리자) */
+    private static final Set<String> GROUP_WIDE_IDP_ROLES = Set.of("EMPLOYEE", "SYSTEM_ADMIN");
+    /** 법인 접미사(예: HR_ADMIN_VN)로만 IdP에서 부여할 수 있는 법인 한정 관리자 역할 */
+    private static final Set<String> COMPANY_SCOPED_IDP_ROLES = Set.of("HR_ADMIN");
+
+    /**
+     * Keycloak 역할을 활성 법인 기준으로 걸러낸다.
+     * - 보안 의도: 접미사 없는 HR_ADMIN·DEPT_HEAD 같은 IdP 역할이 모든 법인에 일괄 적용되면
+     *   한 법인 관리자가 겸직 법인으로 전환해 다른 법인의 양식·게시판·감사로그를 관리할 수 있다.
+     * - SYSTEM_ADMIN/EMPLOYEE만 그룹 전체에 적용한다.
+     * - HR_ADMIN은 "HR_ADMIN_{활성법인}" 형태(예: HR_ADMIN_KR)일 때 해당 법인에서만 HR_ADMIN으로 인정한다.
+     * - 직책 역할(DEPT_HEAD, ENTITY_HEAD)은 IdP 값을 무시하고 ERP 배정에서만 가져온다.
+     */
+    static Set<String> scopedIdpRoles(Set<String> idpRoles, String activeCompany) {
+        Set<String> result = new HashSet<>();
+        for (String role : idpRoles) {
+            if (GROUP_WIDE_IDP_ROLES.contains(role)) {
+                result.add(role);
+                continue;
+            }
+            for (String scoped : COMPANY_SCOPED_IDP_ROLES) {
+                if (role.equals(scoped + "_" + activeCompany)) {
+                    result.add(scoped);
+                }
+            }
+        }
+        return result;
     }
 
     private static void addAll(Set<String> target, Object value) {

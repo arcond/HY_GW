@@ -28,5 +28,13 @@ subprojects {
         implementation 'com.fasterxml.jackson.datatype:jackson-datatype-jsr310'
         compileOnly 'org.projectlombok:lombok:1.18.34'
         annotationProcessor 'org.projectlombok:lombok:1.18.34'
+        // 보안 회귀 테스트 공통 의존성 (JUnit 5 + AssertJ + Mockito)
+        testImplementation 'org.springframework.boot:spring-boot-starter-test'
+        testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    }
+
+    tasks.withType(Test).configureEach {
+        useJUnitPlatform()
+        testLogging { events 'failed'; exceptionFormat 'full' }
     }
 }

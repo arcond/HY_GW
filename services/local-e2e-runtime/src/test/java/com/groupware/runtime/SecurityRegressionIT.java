@@ -1,0 +1,361 @@
+package com.groupware.runtime;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.utility.MountableFile;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.oauth2Login;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/**
+ * [보안 회귀 통합 테스트]
+ * 실제 PostgreSQL 16 컨테이너에 infra/db 초기화 스크립트(스키마·시드·gw_app 계정·FORCE RLS)를 그대로 적용하고,
+ * 앱은 운영과 같이 RLS 대상 계정(gw_app)으로 접속한다. 로컬 E2E로 확인했던 공격 시나리오가
+ * 코드 변경으로 다시 열리면 이 테스트가 실패한다.
+ *
+ * 실행: ./gradlew :services:local-e2e-runtime:test  (Docker 필요)
+ */
+@Testcontainers
+@SpringBootTest
+@AutoConfigureMockMvc
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
+class SecurityRegressionIT {
+
+    /** 테스트 전용 값 (실제 비밀번호 아님) */
+    private static final String APP_DB_PASSWORD = "gw_app_test_only";
+
+    @Container
+    static final PostgreSQLContainer<?> POSTGRES = initScripts(new PostgreSQLContainer<>("postgres:16-alpine")
+        .withDatabaseName("groupware")
+        .withEnv("GW_APP_DB_PASSWORD", APP_DB_PASSWORD)
+        .withEnv("TZ", "UTC"));
+
+    /** infra/db 의 초기화 스크립트를 운영 compose와 동일하게 docker-entrypoint-initdb.d에 넣는다 */
+    private static PostgreSQLContainer<?> initScripts(PostgreSQLContainer<?> c) {
+        Path dir = Path.of("../../infra/db").toAbsolutePath().normalize();
+        try (Stream<Path> files = Files.list(dir)) {
+            files.filter(f -> f.toString().endsWith(".sql") || f.toString().endsWith(".sh"))
+                .forEach(f -> c.withCopyFileToContainer(MountableFile.forHostPath(f, 0755),
+                    "/docker-entrypoint-initdb.d/" + f.getFileName()));
+        } catch (Exception e) {
+            throw new IllegalStateException("infra/db 초기화 스크립트를 찾을 수 없습니다: " + dir, e);
+        }
+        return c;
+    }
+
+    @DynamicPropertySource
+    static void props(DynamicPropertyRegistry r) {
+        r.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+        r.add("spring.datasource.username", () -> "gw_app");
+        r.add("spring.datasource.password", () -> APP_DB_PASSWORD);
+        r.add("spring.security.oauth2.client.registration.keycloak.client-secret", () -> "test-only");
+        // 메일 서버 없음: 알림 메일은 조용히 실패해야 한다 (업무 처리에 영향 없음)
+        r.add("spring.mail.host", () -> "127.0.0.1");
+        r.add("spring.mail.port", () -> "9");
+        r.add("groupware.mailpit.api-url", () -> "http://127.0.0.1:9/api/v1");
+        // 10.0.0.0/8 접속만 사내망으로 인정 (MockMvc 기본 127.0.0.1은 사외망)
+        r.add("groupware.security.internal-networks", () -> "10.0.0.0/8");
+    }
+
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper om;
+
+    /** Keycloak 로그인 세션을 흉내낸다. 신원은 preferred_username 클레임에서만 온다. */
+    private static RequestPostProcessor user(String userId, String... idpRoles) {
+        return oauth2Login().attributes(a -> {
+            a.put("sub", userId);
+            a.put("preferred_username", userId);
+            a.put("roles", List.of(idpRoles));
+        });
+    }
+
+    /** 사내망(10.x)에서 접속한 요청으로 만든다. 대외비 결재·다운로드 시나리오용 */
+    private static RequestPostProcessor internal(RequestPostProcessor login) {
+        return req -> {
+            req.setRemoteAddr("10.1.2.3");
+            return login.postProcessRequest(req);
+        };
+    }
+
+    private static RequestPostProcessor staffKr() { return user("staff.kr", "EMPLOYEE"); }
+    private static RequestPostProcessor ceoKr() { return user("ceo.kr", "EMPLOYEE"); }
+    private static RequestPostProcessor adminKr() { return user("admin.kr", "EMPLOYEE", "SYSTEM_ADMIN"); }
+    private static RequestPostProcessor staffVn() { return user("staff.vn", "EMPLOYEE"); }
+
+    private MockHttpServletRequestBuilder postJson(String path, Object body) throws Exception {
+        return post("/bff/v1" + path).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(om.writeValueAsString(body));
+    }
+
+    private JsonNode json(MockHttpServletRequestBuilder req, int expectedStatus) throws Exception {
+        String body = mvc.perform(req).andExpect(status().is(expectedStatus)).andReturn().getResponse().getContentAsString();
+        return body.isBlank() ? om.nullNode() : om.readTree(body);
+    }
+
+    // ---------------------------------------------------------------- 인증 / 신원
+
+    @Test @Order(1)
+    void 비로그인_요청과_신원헤더_위조는_401() throws Exception {
+        mvc.perform(get("/bff/v1/me")).andExpect(status().isUnauthorized());
+        mvc.perform(get("/bff/v1/me").header("X-Auth-User-Id", "admin.kr").header("X-User-Roles", "SYSTEM_ADMIN"))
+            .andExpect(status().isUnauthorized());
+    }
+
+    @Test @Order(2)
+    void 역할헤더를_보내도_서버계산_역할만_적용된다() throws Exception {
+        JsonNode me = json(get("/bff/v1/me").with(staffKr()).header("X-User-Roles", "SYSTEM_ADMIN"), 200);
+        assertThat(me.get("userId").asText()).isEqualTo("staff.kr");
+        assertThat(me.get("roles").toString()).doesNotContain("SYSTEM_ADMIN");
+        assertThat(me.get("internalNetwork").asBoolean()).isFalse();
+    }
+
+    @Test @Order(3)
+    void 겸직이_없는_법인_선택은_403() throws Exception {
+        mvc.perform(get("/bff/v1/me").with(staffKr()).header("X-Active-Company", "VN")).andExpect(status().isForbidden());
+    }
+
+    @Test @Order(4)
+    void CSRF_토큰없는_변경요청은_403() throws Exception {
+        mvc.perform(post("/bff/v1/approvals/documents").with(staffKr())
+                .contentType(MediaType.APPLICATION_JSON).content("{\"formId\":1,\"title\":\"x\"}"))
+            .andExpect(status().isForbidden());
+    }
+
+    // ---------------------------------------------------------------- 전자결재
+
+    @Test @Order(10)
+    void 결재선은_조직계층으로_계산되고_순서와_권한이_강제된다() throws Exception {
+        // 설비투자 품의서(KR, CRITICAL, 최소 CONFIDENTIAL): DEPT_HEAD → ENTITY_HEAD
+        JsonNode forms = json(get("/bff/v1/approvals/forms").with(staffKr()), 200);
+        long capexId = formId(forms, "CAPEX_APPROVAL");
+
+        // 양식 최소 보안등급보다 낮게 기안 불가
+        json(postJson("/approvals/documents", Map.of("formId", capexId, "title", "t", "securityLevel", "PUBLIC")).with(staffKr()), 400);
+
+        long docId = json(postJson("/approvals/documents",
+            Map.of("formId", capexId, "title", "capex", "content", "c", "securityLevel", "CONFIDENTIAL")).with(staffKr()), 200)
+            .get("docId").asLong();
+        JsonNode doc = findDoc(json(get("/bff/v1/approvals/documents").with(staffKr()), 200), docId);
+        assertThat(doc.get("steps").get(0).get("approver_user_id").asText()).isEqualTo("admin.kr");
+        assertThat(doc.get("steps").get(1).get("approver_user_id").asText()).isEqualTo("ceo.kr");
+
+        // 순서가 아닌 결재자(ceo.kr)는 처리 불가
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "APPROVE")).with(internal(ceoKr())), 403);
+        // 요청 본문에 결재자 목록을 넣어도 무시된다
+        json(postJson("/approvals/documents/" + docId + "/decision",
+            Map.of("decisionType", "ARBITRARY", "approver_ids", List.of("staff.kr"))).with(internal(staffKr())), 403);
+        // 다른 법인 사용자는 문서 존재 자체를 알 수 없다
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "APPROVE")).with(internal(staffVn())), 404);
+        // CRITICAL 양식은 전결 불가
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "ARBITRARY")).with(internal(adminKr())), 403);
+
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "APPROVE")).with(internal(adminKr())), 200);
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "APPROVE")).with(internal(adminKr())), 403);
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "APPROVE")).with(internal(ceoKr())), 200);
+        // 완료 문서 재처리 차단
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "REJECT")).with(internal(ceoKr())), 409);
+    }
+
+    @Test @Order(11)
+    void 부서장_본인의_기안은_법인장으로_상향되고_자기결재가_없다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(adminKr()), 200), "LEAVE_REQ");
+        long docId = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "leave")).with(adminKr()), 200)
+            .get("docId").asLong();
+        JsonNode steps = findDoc(json(get("/bff/v1/approvals/documents").with(adminKr()), 200), docId).get("steps");
+        assertThat(steps).hasSize(1);
+        assertThat(steps.get(0).get("approver_user_id").asText()).isEqualTo("ceo.kr");
+    }
+
+    @Test @Order(12)
+    void 결재자를_찾을수_없으면_기안을_거부한다() throws Exception {
+        // VN 법인에는 ENTITY_HEAD가 없다 → 임의 결재자로 채우지 않고 422
+        long vnForm = formId(json(get("/bff/v1/approvals/forms").with(staffVn()), 200), "VN_EXPENSE");
+        json(postJson("/approvals/documents", Map.of("formId", vnForm, "title", "vn")).with(staffVn()), 422);
+    }
+
+    @Test @Order(13)
+    void PDF_다운로드_허용과_거부가_모두_감사로그에_남는다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        long docId = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "pdf")).with(staffKr()), 200)
+            .get("docId").asLong();
+        // 사외망 + INTERNAL 문서: 서비스가 실제 보안등급으로 재판정해 거부 → DENY 기록
+        mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(staffKr())).andExpect(status().isForbidden());
+        // 사내망 + 기안자: 허용 → ALLOW 기록
+        mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(internal(staffKr()))).andExpect(status().isOk());
+
+        assertThat(auditDecisions("resource_type = 'APPROVAL_DOC' AND resource_id = '" + docId + "' AND action_code = 'DOWNLOAD'"))
+            .containsExactly("DENY", "ALLOW");
+    }
+
+    @Test @Order(14)
+    void 사외망에서도_PUBLIC_문서는_다운로드된다() throws Exception {
+        // 이전에는 AOP 사전 검사가 보안등급을 INTERNAL로 가정해 PUBLIC 문서까지 막았다
+        // 공개 등급 양식(KR)을 관리자가 추가한 뒤 PUBLIC 문서로 기안
+        long publicForm = json(postJson("/admin/approval-forms", Map.of("formCode", "KR_PUBLIC_NOTICE", "formName", "공개 안내",
+            "minSecurityLevel", "PUBLIC")).with(adminKr()), 200).get("formId").asLong();
+        JsonNode created = json(postJson("/approvals/documents",
+            Map.of("formId", publicForm, "title", "public", "securityLevel", "PUBLIC")).with(staffKr()), 200);
+        mvc.perform(get("/bff/v1/approvals/documents/" + created.get("docId").asLong() + "/pdf").with(staffKr()))
+            .andExpect(status().isOk());
+    }
+
+    @Test @Order(15)
+    void 사전검사_거부도_central_audit_logs에_사유와_함께_남는다() throws Exception {
+        mvc.perform(get("/bff/v1/admin/audit-logs").with(user("staff.vn", "EMPLOYEE"))).andExpect(status().isForbidden());
+        try (Connection c = ownerConnection(); Statement st = c.createStatement();
+             ResultSet rs = st.executeQuery("SELECT company_code, resource_type, action_code, detail_json->>'reason' FROM central_audit_logs " +
+                 "WHERE actor_user_id = 'staff.vn' AND decision = 'DENY' ORDER BY audit_id DESC LIMIT 1")) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getString(1)).isEqualTo("VN"); // 거부자의 활성 법인 범위로 기록 (법인 관리자만 조회)
+            assertThat(rs.getString(2)).isEqualTo("APPROVAL_FORM");
+            assertThat(rs.getString(3)).isEqualTo("ADMIN_MANAGE");
+            assertThat(rs.getString(4)).isEqualTo("RBAC_ADMIN_REQUIRED");
+        }
+    }
+
+    // ---------------------------------------------------------------- 게시판
+
+    @Test @Order(20)
+    void 비밀댓글은_작성자_게시글작성자_관리자만_본다() throws Exception {
+        long boardId = boardId(json(get("/bff/v1/boards").with(staffKr()), 200), "KR_GENERAL");
+        long postId = json(postJson("/boards/" + boardId + "/posts", Map.of("title", "p", "content", "x")).with(staffKr()), 200)
+            .get("postId").asLong();
+        json(postJson("/boards/posts/" + postId + "/comments", Map.of("content", "admin-secret", "isSecret", true)).with(adminKr()), 200);
+
+        assertThat(commentsOf(json(get("/bff/v1/boards/" + boardId + "/posts").with(ceoKr()), 200), postId))
+            .doesNotContain("admin-secret").contains("비밀 댓글입니다.");
+        assertThat(commentsOf(json(get("/bff/v1/boards/" + boardId + "/posts").with(staffKr()), 200), postId))
+            .contains("admin-secret");
+
+        // 타 법인 사용자의 댓글·읽음 처리, 존재하지 않는 게시글은 404
+        json(postJson("/boards/posts/" + postId + "/comments", Map.of("content", "x")).with(staffVn()), 404);
+        json(postJson("/boards/posts/" + postId + "/read", Map.of()).with(staffVn()), 404);
+        json(postJson("/boards/posts/999999/comments", Map.of("content", "x")).with(staffKr()), 404);
+    }
+
+    @Test @Order(21)
+    void 게시판_읽기쓰기_역할이_적용된다() throws Exception {
+        long boardId = json(postJson("/admin/boards", Map.of("boardCode", "KR_LEADERS", "boardName", "leaders",
+            "readRoles", List.of("DEPT_HEAD", "ENTITY_HEAD"), "writeRoles", List.of("ENTITY_HEAD"))).with(adminKr()), 200)
+            .get("boardId").asLong();
+        json(postJson("/admin/boards", Map.of("boardCode", "BAD", "boardName", "x", "readRoles", List.of("ROOT"))).with(adminKr()), 400);
+
+        assertThat(json(get("/bff/v1/boards").with(staffKr()), 200).toString()).doesNotContain("KR_LEADERS");
+        mvc.perform(get("/bff/v1/boards/" + boardId + "/posts").with(staffKr())).andExpect(status().isNotFound());
+        json(postJson("/boards/" + boardId + "/posts", Map.of("title", "x")).with(staffKr()), 404);
+        json(postJson("/boards/" + boardId + "/posts", Map.of("title", "lead")).with(ceoKr()), 200);
+    }
+
+    @Test @Order(22)
+    void 일반직원은_관리기능을_쓸수없고_관리자도_타법인은_불가() throws Exception {
+        json(postJson("/admin/boards", Map.of("boardCode", "X", "boardName", "x")).with(staffKr()), 403);
+        mvc.perform(get("/bff/v1/admin/audit-logs").with(staffKr())).andExpect(status().isForbidden());
+        json(postJson("/admin/boards", Map.of("boardCode", "VN_X", "boardName", "x", "companyCode", "VN")).with(adminKr()), 403);
+        // IdP의 접미사 없는 HR_ADMIN은 법인 관리자 권한이 되지 않는다
+        json(postJson("/admin/boards", Map.of("boardCode", "HR_X", "boardName", "x")).with(user("staff.kr", "EMPLOYEE", "HR_ADMIN")), 403);
+        json(postJson("/admin/boards", Map.of("boardCode", "HR_KR", "boardName", "x")).with(user("staff.kr", "EMPLOYEE", "HR_ADMIN_KR")), 200);
+    }
+
+    // ---------------------------------------------------------------- DB 계층 RLS (앱 계정 직접 접속)
+
+    @Test @Order(30)
+    void 세션변수가_없으면_어떤_행도_보이지_않는다() throws Exception {
+        try (Connection c = appConnection(); Statement st = c.createStatement();
+             ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM approval_documents")) {
+            rs.next();
+            assertThat(rs.getInt(1)).isZero();
+        }
+    }
+
+    @Test @Order(31)
+    void 다른법인_행_쓰기와_감사로그_삭제는_DB가_거부한다() throws Exception {
+        try (Connection c = appConnection()) {
+            c.setAutoCommit(false);
+            try (Statement st = c.createStatement()) {
+                st.execute("SELECT set_config('app.current_company_code', 'KR', true)");
+                assertThatThrownBy(() -> st.executeUpdate(
+                    "INSERT INTO central_audit_logs (trace_id, actor_user_id, company_code, service_name, resource_type, resource_id, action_code, decision, detail_json) " +
+                    "VALUES ('t', 'x', 'VN', 's', 'r', '1', 'a', 'ALLOW', '{}'::jsonb)"))
+                    .isInstanceOf(SQLException.class);
+            }
+            c.rollback();
+            try (Statement st = c.createStatement()) {
+                st.execute("SELECT set_config('app.current_company_code', 'KR', true)");
+                assertThatThrownBy(() -> st.executeUpdate("DELETE FROM central_audit_logs")).isInstanceOf(SQLException.class);
+            }
+            c.rollback();
+        }
+    }
+
+    // ---------------------------------------------------------------- 헬퍼
+
+    private static Connection appConnection() throws SQLException {
+        return DriverManager.getConnection(POSTGRES.getJdbcUrl(), "gw_app", APP_DB_PASSWORD);
+    }
+
+    /** 검증용 소유자 계정 (감사로그 확인 전용, 앱은 사용하지 않음) */
+    private static Connection ownerConnection() throws SQLException {
+        return DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    /** 조건에 맞는 감사로그 결정값을 기록 순서대로 반환 (검증용 소유자 계정으로 조회) */
+    private static List<String> auditDecisions(String where) throws SQLException {
+        List<String> out = new java.util.ArrayList<>();
+        try (Connection c = ownerConnection(); Statement st = c.createStatement();
+             ResultSet rs = st.executeQuery("SELECT decision FROM central_audit_logs WHERE " + where + " ORDER BY audit_id")) {
+            while (rs.next()) out.add(rs.getString(1));
+        }
+        return out;
+    }
+
+    private static long formId(JsonNode forms, String code) {
+        for (JsonNode f : forms) if (code.equals(f.get("form_code").asText())) return f.get("form_id").asLong();
+        throw new AssertionError("양식 없음: " + code);
+    }
+
+    private static long boardId(JsonNode boards, String code) {
+        for (JsonNode b : boards) if (code.equals(b.get("board_code").asText())) return b.get("board_id").asLong();
+        throw new AssertionError("게시판 없음: " + code);
+    }
+
+    private static JsonNode findDoc(JsonNode docs, long docId) {
+        for (JsonNode d : docs) if (d.get("doc_id").asLong() == docId) return d;
+        throw new AssertionError("문서 없음: " + docId);
+    }
+
+    private static String commentsOf(JsonNode posts, long postId) {
+        for (JsonNode p : posts) if (p.get("post_id").asLong() == postId) return p.get("comments").toString();
+        throw new AssertionError("게시글 없음: " + postId);
+    }
+}

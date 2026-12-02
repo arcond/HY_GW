@@ -1,0 +1,59 @@
+# 보안 회귀 CI
+# - 백엔드: 정책 엔진/IP 판정/역할 범위 단위 테스트 + Testcontainers(PostgreSQL 16, infra/db 초기화 스크립트, FORCE RLS) 통합 테스트
+# - 프론트엔드: 타입 검사 + 빌드
+# 비밀값은 사용하지 않는다. 통합 테스트의 DB 비밀번호는 테스트 전용 고정값이다.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11'
+      - name: Compile all modules
+        run: gradle compileJava compileTestJava --no-daemon
+      - name: Security regression tests
+        run: gradle :libs:common-authz:test :services:local-e2e-runtime:test --no-daemon
+      - name: Upload test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-reports
+          path: |
+            libs/*/build/reports/tests/
+            services/*/build/reports/tests/
+          if-no-files-found: ignore
+
+  frontend:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend/portal-web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      # package-lock.json을 아직 저장소에 포함하지 않아 npm ci 대신 npm install 사용
+      - run: npm install --no-audit --no-fund
+      - run: npm run build

@@ -5,6 +5,7 @@ import com.groupware.authz.annotation.RequireGroupwareAuthz;
 import com.groupware.authz.engine.PolicyEvaluator;
 import com.groupware.authz.model.AuthContext;
 import com.groupware.authz.model.AuthzDecision;
+import com.groupware.runtime.service.ApprovalLineResolver;
 import com.groupware.runtime.service.DbAuditAndRlsSupport;
 import com.lowagie.text.Document;
 import com.lowagie.text.Paragraph;
@@ -19,8 +20,10 @@ import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestClient;
 import org.springframework.web.server.ResponseStatusException;
+import org.springframework.web.util.UriComponentsBuilder;
 
 import java.io.ByteArrayOutputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.time.Instant;
@@ -38,6 +41,7 @@ public class LivePortalApiController {
     private final PolicyEvaluator policyEvaluator;
     private final JavaMailSender mailSender;
     private final ObjectMapper objectMapper;
+    private final ApprovalLineResolver approvalLineResolver;
     private final RestClient restClient = RestClient.create();
 
     @Value("${groupware.mailpit.api-url:http://mailpit:8025/api/v1}")
@@ -48,13 +52,15 @@ public class LivePortalApiController {
         DbAuditAndRlsSupport rlsAudit,
         PolicyEvaluator policyEvaluator,
         JavaMailSender mailSender,
-        ObjectMapper objectMapper
+        ObjectMapper objectMapper,
+        ApprovalLineResolver approvalLineResolver
     ) {
         this.jdbc = jdbc;
         this.rlsAudit = rlsAudit;
         this.policyEvaluator = policyEvaluator;
         this.mailSender = mailSender;
         this.objectMapper = objectMapper;
+        this.approvalLineResolver = approvalLineResolver;
     }
 
     private static final Set<String> SECURITY_LEVELS = Set.of("PUBLIC", "INTERNAL", "CONFIDENTIAL");
@@ -154,19 +160,30 @@ public class LivePortalApiController {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "formId가 필요합니다.");
         }
         Long formId = formNo.longValue();
-        Integer usableForm = jdbc.queryForObject(
-            "SELECT COUNT(*) FROM approval_form_templates WHERE form_id = ? AND active_yn = TRUE AND company_code IN ('ALL', ?)",
-            Integer.class, formId, ctx.activeCompanyCode()
+        List<Map<String, Object>> forms = jdbc.queryForList(
+            "SELECT default_steps_json::text AS default_steps_json, min_security_level FROM approval_form_templates " +
+            "WHERE form_id = ? AND active_yn = TRUE AND company_code IN ('ALL', ?)",
+            formId, ctx.activeCompanyCode()
         );
-        if (usableForm == null || usableForm == 0) {
+        if (forms.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "현재 법인에서 사용할 수 없는 결재 양식입니다.");
         }
+        Map<String, Object> form = forms.get(0);
         String title = String.valueOf(req.get("title"));
         String content = String.valueOf(req.getOrDefault("content", ""));
         String secLevel = String.valueOf(req.getOrDefault("securityLevel", "INTERNAL")).toUpperCase(Locale.ROOT);
         if (!SECURITY_LEVELS.contains(secLevel)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "허용되지 않은 보안등급입니다.");
         }
+        // 양식의 최소 보안등급보다 낮게 기안할 수 없다 (예: 설비투자 품의서를 PUBLIC으로 낮춰 노출하는 것 차단)
+        String minSecLevel = String.valueOf(form.get("min_security_level"));
+        if (securityRank(secLevel, 0) < securityRank(minSecLevel, 2)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "이 양식은 보안등급 " + minSecLevel + " 이상으로만 기안할 수 있습니다.");
+        }
+        // 결재선은 서버가 양식 정의 + ERP 조직 계층으로 계산한다 (클라이언트 지정 불가, 기안자 자기 결재 불가)
+        List<ApprovalLineResolver.ResolvedStep> line = approvalLineResolver.resolve(
+            ctx.activeCompanyCode(), ctx.userId(), ctx.activeDeptId(), (String) form.get("default_steps_json")
+        );
         String docNo = ctx.activeCompanyCode() + "-2026-" + String.format("%05d", (int) (System.currentTimeMillis() % 100000));
         String payloadJson = objectMapper.writeValueAsString(Map.of("content", content));
 
@@ -176,22 +193,24 @@ public class LivePortalApiController {
             Long.class, docNo, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, payloadJson, secLevel
         );
 
-        jdbc.update(
-            "INSERT INTO approval_line_steps (doc_id, company_code, step_order, approver_user_id, step_type, decision_status) VALUES (?, ?, 1, 'admin.kr', 'APPROVAL', 'PENDING')",
-            docId, ctx.activeCompanyCode()
-        );
-        jdbc.update(
-            "INSERT INTO approval_line_steps (doc_id, company_code, step_order, approver_user_id, step_type, decision_status) VALUES (?, ?, 2, 'ceo.kr', 'APPROVAL', 'PENDING')",
-            docId, ctx.activeCompanyCode()
-        );
+        for (ApprovalLineResolver.ResolvedStep step : line) {
+            jdbc.update(
+                "INSERT INTO approval_line_steps (doc_id, company_code, step_order, approver_user_id, step_type, sla_timeout_hours, decision_status) " +
+                "VALUES (?, ?, ?, ?, 'APPROVAL', ?, 'PENDING')",
+                docId, ctx.activeCompanyCode(), step.stepOrder(), step.approverUserId(), step.timeoutHours()
+            );
+        }
         jdbc.update(
             "INSERT INTO approval_histories (doc_id, company_code, actor_user_id, action_type, step_order, from_status, to_status, comments) VALUES (?, ?, ?, 'SUBMIT', 0, 'DRAFT', 'IN_PROGRESS', '신규 기안 상신')",
             docId, ctx.activeCompanyCode(), ctx.userId()
         );
 
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), "CREATE", "ALLOW");
-        String mailBody = "신규 결재 문서가 상신되었습니다.\n보안등급: " + secLevel + "\n내용: " + content;
-        sendNotificationMailSilently("admin.kr@company.local", "[결재 요청] " + docNo + " " + title, mailBody);
+        // 대외비 문서는 메일 본문에 내용을 싣지 않는다 (메일은 사내망/정규직 조건 밖으로 전달될 수 있음)
+        String mailBody = "신규 결재 문서가 상신되었습니다.\n보안등급: " + secLevel
+            + ("CONFIDENTIAL".equals(secLevel) ? "\n내용: [대외비] 그룹웨어에서 확인하세요." : "\n내용: " + content);
+        // 결재 요청 알림은 계산된 1단계 결재자에게만 발송
+        sendNotificationMailSilently(line.get(0).approverUserId() + "@company.local", "[결재 요청] " + docNo + " " + title, mailBody);
         return Map.of("docId", docId, "docNo", docNo, "status", "IN_PROGRESS");
     }
 
@@ -420,10 +439,14 @@ public class LivePortalApiController {
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "READ")
     public List<Map<String, Object>> listBoards(AuthContext ctx) {
         rlsAudit.applyRls(ctx);
+        // read_roles에 사용자 역할이 하나라도 있는 게시판만 노출 (SYSTEM_ADMIN은 전체)
+        String roleCsv = roleCsv(ctx);
         return jdbc.queryForList(
-            "SELECT board_id, company_code, board_code, board_name, description, allow_secret_comment, allow_attachment, track_read_receipt " +
-            "FROM board_masters WHERE active_yn = TRUE AND company_code IN ('ALL', ?) ORDER BY board_id ASC",
-            ctx.activeCompanyCode()
+            "SELECT board_id, company_code, board_code, board_name, description, allow_secret_comment, allow_attachment, track_read_receipt, " +
+            "(write_roles && string_to_array(?, ',') OR ?) AS can_write " +
+            "FROM board_masters WHERE active_yn = TRUE AND company_code IN ('ALL', ?) " +
+            "AND (read_roles && string_to_array(?, ',') OR ?) ORDER BY board_id ASC",
+            roleCsv, isSystemAdmin(ctx), ctx.activeCompanyCode(), roleCsv, isSystemAdmin(ctx)
         );
     }
 
@@ -439,14 +462,17 @@ public class LivePortalApiController {
         String desc = String.valueOf(req.getOrDefault("description", company + " 법인 게시판"));
         boolean secret = Boolean.TRUE.equals(req.get("allowSecretComment"));
         boolean receipt = Boolean.TRUE.equals(req.get("trackReadReceipt"));
+        String readRoles = validatedRoleCsv(req.get("readRoles"));
+        String writeRoles = validatedRoleCsv(req.get("writeRoles"));
 
         Long boardId = jdbc.queryForObject(
-            "INSERT INTO board_masters (company_code, board_code, board_name, description, allow_secret_comment, allow_attachment, track_read_receipt, created_by) " +
-            "VALUES (?, ?, ?, ?, ?, TRUE, ?, ?) RETURNING board_id",
-            Long.class, company, code, name, desc, secret, receipt, ctx.userId()
+            "INSERT INTO board_masters (company_code, board_code, board_name, description, read_roles, write_roles, allow_secret_comment, allow_attachment, track_read_receipt, created_by) " +
+            "VALUES (?, ?, ?, ?, string_to_array(?, ','), string_to_array(?, ','), ?, TRUE, ?, ?) RETURNING board_id",
+            Long.class, company, code, name, desc, readRoles, writeRoles, secret, receipt, ctx.userId()
         );
         rlsAudit.recordAudit(ctx, "board-service", "BOARD_MASTER", String.valueOf(boardId), "ADMIN_MANAGE", "ALLOW");
-        return Map.of("boardId", boardId, "companyCode", company, "boardCode", code, "boardName", name);
+        return Map.of("boardId", boardId, "companyCode", company, "boardCode", code, "boardName", name,
+            "readRoles", List.of(readRoles.split(",")), "writeRoles", List.of(writeRoles.split(",")));
     }
 
     @GetMapping("/boards/{boardId}/posts")
@@ -454,6 +480,8 @@ public class LivePortalApiController {
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "READ")
     public List<Map<String, Object>> listPosts(AuthContext ctx, @PathVariable Long boardId) {
         rlsAudit.applyRls(ctx);
+        requireVisibleBoard(ctx, boardId);
+        boolean canViewConfidential = canViewConfidential(ctx);
         List<Map<String, Object>> posts = jdbc.queryForList(
             "SELECT post_id, board_id, company_code, author_user_id, title, content_html, security_level, is_pinned, created_at_utc " +
             "FROM board_posts WHERE board_id = ? AND company_code IN ('ALL', ?) ORDER BY is_pinned DESC, post_id DESC",
@@ -461,10 +489,25 @@ public class LivePortalApiController {
         );
         for (Map<String, Object> post : posts) {
             Long postId = ((Number) post.get("post_id")).longValue();
-            post.put("comments", jdbc.queryForList(
+            String postAuthor = String.valueOf(post.get("author_user_id"));
+
+            // 대외비 게시글: 정규직 + 사내망이 아니면 본문을 내려보내지 않는다 (목록 제목만 노출)
+            if ("CONFIDENTIAL".equals(String.valueOf(post.get("security_level"))) && !canViewConfidential) {
+                post.put("content_html", CONFIDENTIAL_MASK);
+            }
+
+            List<Map<String, Object>> comments = jdbc.queryForList(
                 "SELECT comment_id, author_user_id, content, is_secret, created_at_utc FROM board_comments WHERE post_id = ? ORDER BY comment_id ASC",
                 postId
-            ));
+            );
+            // 비밀댓글: 댓글 작성자·게시글 작성자·시스템 관리자만 내용 열람. 그 외에는 서버에서 내용을 지운다.
+            for (Map<String, Object> c : comments) {
+                if (Boolean.TRUE.equals(c.get("is_secret")) && !canReadSecretComment(ctx, String.valueOf(c.get("author_user_id")), postAuthor)) {
+                    c.put("content", SECRET_COMMENT_MASK);
+                    c.put("author_user_id", "익명");
+                }
+            }
+            post.put("comments", comments);
             Integer readCount = jdbc.queryForObject("SELECT COUNT(*) FROM board_read_receipts WHERE post_id = ?", Integer.class, postId);
             post.put("readCount", readCount != null ? readCount : 0);
         }
@@ -476,14 +519,12 @@ public class LivePortalApiController {
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "CREATE")
     public Map<String, Object> createPost(AuthContext ctx, @PathVariable Long boardId, @RequestBody Map<String, Object> req) {
         rlsAudit.applyRls(ctx);
-        List<String> boardCompanies = jdbc.queryForList(
-            "SELECT company_code FROM board_masters WHERE board_id = ? AND active_yn = TRUE AND company_code IN ('ALL', ?)",
-            String.class, boardId, ctx.activeCompanyCode()
-        );
-        if (boardCompanies.isEmpty()) {
-            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "게시판을 찾을 수 없습니다.");
+        Map<String, Object> board = requireVisibleBoard(ctx, boardId);
+        // 게시판별 쓰기 역할(write_roles)이 없으면 403 (예: 공지 게시판은 HR_ADMIN만 작성)
+        if (!Boolean.TRUE.equals(board.get("can_write"))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "이 게시판에 글을 쓸 권한이 없습니다.");
         }
-        String targetCompany = boardCompanies.get(0);
+        String targetCompany = String.valueOf(board.get("company_code"));
         // 전사 공통(ALL) 게시판 글쓰기는 SYSTEM_ADMIN만 (정책 엔진의 ALL 쓰기 규칙)
         authorizeResource(ctx, "BOARD_POST", "CREATE", Map.of("company_code", targetCompany));
         boolean canPin = ctx.hasAnyRole(List.of("SYSTEM_ADMIN", "HR_ADMIN"));
@@ -508,10 +549,19 @@ public class LivePortalApiController {
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "CREATE")
     public Map<String, Object> addComment(AuthContext ctx, @PathVariable Long postId, @RequestBody Map<String, Object> req) {
         rlsAudit.applyRls(ctx);
+        // 활성 법인(또는 전사 공통) 게시판의 게시글에만 댓글 허용 — 타 법인 게시글은 존재 여부도 노출하지 않음(404)
+        Map<String, Object> post = requireVisiblePost(ctx, postId);
+        boolean secret = Boolean.TRUE.equals(req.get("isSecret"));
+        if (secret && !Boolean.TRUE.equals(post.get("allow_secret_comment"))) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "이 게시판은 비밀댓글을 허용하지 않습니다.");
+        }
+        Object rawContent = req.get("content");
+        if (rawContent == null || String.valueOf(rawContent).isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "댓글 내용이 필요합니다.");
+        }
         Long cid = jdbc.queryForObject(
             "INSERT INTO board_comments (post_id, company_code, author_user_id, content, is_secret) VALUES (?, ?, ?, ?, ?) RETURNING comment_id",
-            Long.class, postId, ctx.activeCompanyCode(), ctx.userId(),
-            String.valueOf(req.get("content")), Boolean.TRUE.equals(req.get("isSecret"))
+            Long.class, postId, ctx.activeCompanyCode(), ctx.userId(), String.valueOf(rawContent), secret
         );
         // 댓글 작성(비밀댓글 포함) 변경 이력을 같은 트랜잭션으로 감사 기록 — 댓글 저장과 원자적으로 커밋
         rlsAudit.recordAudit(ctx, "board-service", "BOARD_COMMENT", String.valueOf(cid), "CREATE", "ALLOW");
@@ -523,6 +573,7 @@ public class LivePortalApiController {
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "READ")
     public Map<String, Object> markRead(AuthContext ctx, @PathVariable Long postId) {
         rlsAudit.applyRls(ctx);
+        requireVisiblePost(ctx, postId); // 타 법인 게시글 읽음 처리 차단
         jdbc.update(
             "INSERT INTO board_read_receipts (post_id, user_id, company_code) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             postId, ctx.userId(), ctx.activeCompanyCode()
@@ -535,13 +586,42 @@ public class LivePortalApiController {
     @RequireGroupwareAuthz(resource = "MAIL", action = "READ")
     @SuppressWarnings("unchecked")
     public List<Map<String, Object>> listMailpitMessages(AuthContext ctx) {
+        // 로그인 사용자 주소로 수신된 메일만 조회한다 (Mailpit 검색 API의 to: 필터 + 서버 측 재확인).
+        // 이전에는 Mailpit 전체 메일을 그대로 반환해 타인 메일이 노출됐다.
+        String myAddress = mailAddressOf(ctx);
         try {
-            Map<String, Object> res = restClient.get().uri(mailpitApiUrl + "/messages").retrieve().body(Map.class);
+            URI uri = UriComponentsBuilder.fromUriString(mailpitApiUrl + "/search")
+                .queryParam("query", "to:\"" + myAddress + "\"")
+                .queryParam("limit", 50)
+                .encode()
+                .build()
+                .toUri();
+            Map<String, Object> res = restClient.get().uri(uri).retrieve().body(Map.class);
             if (res != null && res.get("messages") instanceof List<?> list) {
-                return (List<Map<String, Object>>) list;
+                return ((List<Map<String, Object>>) list).stream()
+                    .filter(m -> isAddressedTo(m, myAddress))
+                    .toList();
             }
         } catch (Exception ignored) {}
         return List.of();
+    }
+
+    /** Mailpit 메시지의 To/Cc 목록에 주소가 실제로 포함되는지 확인 (검색 결과를 그대로 믿지 않음) */
+    private static boolean isAddressedTo(Map<String, Object> message, String address) {
+        for (String field : List.of("To", "Cc")) {
+            if (message.get(field) instanceof List<?> recipients) {
+                for (Object r : recipients) {
+                    if (r instanceof Map<?, ?> rm && address.equalsIgnoreCase(String.valueOf(rm.get("Address")))) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    private static String mailAddressOf(AuthContext ctx) {
+        return ctx.userId() + "@company.local";
     }
 
     @PostMapping("/mail/send")
@@ -550,7 +630,7 @@ public class LivePortalApiController {
     public Map<String, Object> sendMail(AuthContext ctx, @RequestBody Map<String, String> req) {
         rlsAudit.applyRls(ctx);
         SimpleMailMessage msg = new SimpleMailMessage();
-        msg.setFrom(ctx.userId() + "@company.local");
+        msg.setFrom(mailAddressOf(ctx)); // 발신자는 로그인 사용자로 고정
         msg.setTo(req.get("to"));
         msg.setSubject(req.get("subject"));
         msg.setText(req.getOrDefault("body", ""));
@@ -569,6 +649,80 @@ public class LivePortalApiController {
             "SELECT audit_id, occurred_utc, actor_user_id, company_code, source_ip, service_name, resource_type, resource_id, action_code, decision " +
             "FROM central_audit_logs ORDER BY audit_id DESC LIMIT 30"
         );
+    }
+
+    private static final String SECRET_COMMENT_MASK = "비밀 댓글입니다.";
+    private static final String CONFIDENTIAL_MASK = "[대외비] 정규직 + 사내망/VPN 접속 시에만 본문을 열람할 수 있습니다.";
+
+    /** 활성 법인 또는 전사 공통(ALL)의 활성 게시판인지 확인. 아니면 404 */
+    private Map<String, Object> requireVisibleBoard(AuthContext ctx, Long boardId) {
+        List<Map<String, Object>> boards = jdbc.queryForList(
+            "SELECT board_id, company_code, allow_secret_comment, " +
+            "(write_roles && string_to_array(?, ',') OR ?) AS can_write FROM board_masters " +
+            "WHERE board_id = ? AND active_yn = TRUE AND company_code IN ('ALL', ?) " +
+            "AND (read_roles && string_to_array(?, ',') OR ?)",
+            roleCsv(ctx), isSystemAdmin(ctx), boardId, ctx.activeCompanyCode(), roleCsv(ctx), isSystemAdmin(ctx)
+        );
+        if (boards.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "게시판을 찾을 수 없습니다.");
+        }
+        return boards.get(0);
+    }
+
+    /** 활성 법인(또는 ALL) 게시판에 속한, 활성 법인(또는 ALL) 게시글인지 확인. 아니면 404 */
+    private Map<String, Object> requireVisiblePost(AuthContext ctx, Long postId) {
+        List<Map<String, Object>> posts = jdbc.queryForList(
+            "SELECT p.post_id, p.board_id, p.company_code, p.author_user_id, m.allow_secret_comment " +
+            "FROM board_posts p JOIN board_masters m ON m.board_id = p.board_id AND m.active_yn = TRUE " +
+            "WHERE p.post_id = ? AND p.company_code IN ('ALL', ?) AND m.company_code IN ('ALL', ?) " +
+            "AND (m.read_roles && string_to_array(?, ',') OR ?)",
+            postId, ctx.activeCompanyCode(), ctx.activeCompanyCode(), roleCsv(ctx), isSystemAdmin(ctx)
+        );
+        if (posts.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "게시글을 찾을 수 없습니다.");
+        }
+        return posts.get(0);
+    }
+
+    /** 게시판 역할 지정에 허용되는 값 (임의 문자열 저장 차단) */
+    private static final Set<String> BOARD_ROLE_VALUES = Set.of("EMPLOYEE", "DEPT_HEAD", "ENTITY_HEAD", "HR_ADMIN", "SYSTEM_ADMIN");
+
+    /** 사용자 역할을 PostgreSQL string_to_array 입력용 CSV로 변환 (역할 값은 서버가 계산한 것만 사용) */
+    private static String roleCsv(AuthContext ctx) {
+        return String.join(",", new TreeSet<>(ctx.roles()));
+    }
+
+    private static boolean isSystemAdmin(AuthContext ctx) {
+        return ctx.hasAnyRole(List.of("SYSTEM_ADMIN"));
+    }
+
+    /** 요청의 역할 목록을 허용 값으로만 검증. 비어 있으면 EMPLOYEE(전 임직원) */
+    private static String validatedRoleCsv(Object raw) {
+        if (raw == null) return "EMPLOYEE";
+        if (!(raw instanceof List<?> list) || list.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "역할 목록은 비어 있지 않은 배열이어야 합니다.");
+        }
+        Set<String> roles = new TreeSet<>();
+        for (Object r : list) {
+            String role = String.valueOf(r).trim().toUpperCase(Locale.ROOT);
+            if (!BOARD_ROLE_VALUES.contains(role)) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "허용되지 않은 게시판 역할입니다: " + role);
+            }
+            roles.add(role);
+        }
+        return String.join(",", roles);
+    }
+
+    /** 비밀댓글 열람 가능자: 댓글 작성자, 게시글 작성자, 시스템 관리자 */
+    private static boolean canReadSecretComment(AuthContext ctx, String commentAuthor, String postAuthor) {
+        return ctx.userId().equals(commentAuthor)
+            || ctx.userId().equals(postAuthor)
+            || ctx.hasAnyRole(List.of("SYSTEM_ADMIN"));
+    }
+
+    /** 대외비 열람 환경 조건 (정책 엔진의 ABAC_CONFIDENTIAL_ENV 규칙과 동일) */
+    private static boolean canViewConfidential(AuthContext ctx) {
+        return "REGULAR".equalsIgnoreCase(ctx.employmentType()) && ctx.internalNetwork();
     }
 
     private void sendNotificationMailSilently(String to, String subject, String body) {

@@ -44,19 +44,31 @@ public class DbAuditAndRlsSupport {
      * - 새 트랜잭션에는 RLS 세션 변수가 없으므로 여기서 다시 주입한다.
      */
     public void recordAuditIndependently(AuthContext ctx, String service, String resourceType, String resourceId, String action, String decision) {
+        recordAuditIndependently(ctx, service, resourceType, resourceId, action, decision, null);
+    }
+
+    /** 거부 사유 코드(reasonCode)를 detail_json.reason 에 함께 남기는 독립 트랜잭션 기록 */
+    public void recordAuditIndependently(AuthContext ctx, String service, String resourceType, String resourceId,
+                                         String action, String decision, String reasonCode) {
         independentTx.executeWithoutResult(status -> {
             applyRls(ctx);
-            recordAudit(ctx, service, resourceType, resourceId, action, decision);
+            insert(ctx, service, resourceType, resourceId, action, decision, reasonCode);
         });
     }
 
     /** central_audit_logs 테이블에 UTC 표준 감사 로그 영구 기록 (호출한 트랜잭션에 참여) */
     public void recordAudit(AuthContext ctx, String service, String resourceType, String resourceId, String action, String decision) {
+        insert(ctx, service, resourceType, resourceId, action, decision, null);
+    }
+
+    private void insert(AuthContext ctx, String service, String resourceType, String resourceId,
+                        String action, String decision, String reasonCode) {
+        // detail_json은 파라미터 바인딩으로만 구성 (사유 코드 문자열을 SQL/JSON에 직접 이어 붙이지 않음)
         jdbc.update(
             "INSERT INTO central_audit_logs (trace_id, actor_user_id, company_code, source_ip, edge_region, service_name, resource_type, resource_id, action_code, decision, detail_json) " +
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '{}'::jsonb)",
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CASE WHEN ?::text IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('reason', ?::text) END)",
             ctx.traceId(), ctx.userId(), ctx.activeCompanyCode(), ctx.sourceIp(),
-            ctx.edgeRegion(), service, resourceType, resourceId, action, decision
+            ctx.edgeRegion(), service, resourceType, resourceId, action, decision, reasonCode, reasonCode
         );
     }
 }

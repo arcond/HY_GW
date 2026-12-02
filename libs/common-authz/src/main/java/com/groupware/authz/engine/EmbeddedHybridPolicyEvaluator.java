@@ -42,9 +42,15 @@ public class EmbeddedHybridPolicyEvaluator implements PolicyEvaluator {
         // 3단계: 관리자 동적 추가(전자결재 양식 / 게시판) RBAC 검증
         if ("ADMIN_MANAGE".equals(action)) {
             if (!ctx.hasAnyRole(List.of("SYSTEM_ADMIN", "HR_ADMIN"))) {
-                return AuthzDecision.deny("RBAC_ADMIN_REQUIRED", "관리자(SYSTEM_ADMIN) 권한이 필요합니다.");
+                return AuthzDecision.deny("RBAC_ADMIN_REQUIRED", "활성 법인의 관리자(SYSTEM_ADMIN 또는 해당 법인 HR_ADMIN) 권한이 필요합니다.");
             }
             return AuthzDecision.allow("RBAC_ADMIN_OK");
+        }
+
+        // 사전 검사(AOP)는 여기까지만 판정한다. 리소스 보안등급을 모르는 상태에서 INTERNAL로 가정하면
+        // 사외망의 PUBLIC 문서 다운로드까지 막히므로, 리소스 단위 ABAC는 서비스의 재판정에 맡긴다.
+        if (Boolean.TRUE.equals(resourceAttrs.get(PRECHECK_ATTR))) {
+            return AuthzDecision.allow("PRECHECK_TENANT_RBAC_PASS");
         }
 
         // 결재 승인: 직책(DEPT_HEAD 등)만으로는 승인할 수 없다. 리소스 단위 판정 시 반드시
