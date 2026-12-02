@@ -1,0 +1,36 @@
+{
+  "realm": "global-groupware",
+  "enabled": true,
+  "displayName": "Global Groupware SSO (OIDC / SAML 2.0)",
+  "sslRequired": "external",
+  "roles": {
+    "realm": [
+      { "name": "EMPLOYEE", "description": "일반 임직원" },
+      { "name": "DEPT_HEAD", "description": "부서장/팀장 (직책 기반)" },
+      { "name": "ENTITY_HEAD", "description": "해외 법인장" },
+      { "name": "HR_ADMIN", "description": "인사/조직 관리자" },
+      { "name": "SYSTEM_ADMIN", "description": "시스템 관리자 (결재양식·게시판 동적 추가)" }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "portal-bff",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "change-me-in-production-bff-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": ["http://localhost:8081/login/oauth2/code/keycloak"],
+      "webOrigins": ["http://localhost:5173"]
+    },
+    {
+      "clientId": "urn:federation:MicrosoftOnline",
+      "name": "Microsoft 365 SAML 2.0 Federation",
+      "enabled": true,
+      "protocol": "saml",
+      "frontchannelLogout": true,
+      "redirectUris": ["https://login.microsoftonline.com/login.srf"]
+    }
+  ]
+}

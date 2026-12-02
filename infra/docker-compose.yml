@@ -1,0 +1,39 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: gw-postgres
+    environment:
+      POSTGRES_DB: groupware
+      POSTGRES_USER: gw_app_user
+      POSTGRES_PASSWORD: gw_dev_password
+      TZ: UTC
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./db:/docker-entrypoint-initdb.d:ro
+
+  redis:
+    image: redis:7-alpine
+    container_name: gw-redis
+    ports:
+      - "6379:6379"
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.0
+    container_name: gw-keycloak
+    command: start-dev --import-realm
+    environment:
+      KEYCLOAK_ADMIN: admin
+      KEYCLOAK_ADMIN_PASSWORD: admin
+      TZ: UTC
+    ports:
+      - "8088:8080"
+    volumes:
+      - ./keycloak:/opt/keycloak/data/import:ro
+
+  mailpit:
+    image: axllent/mailpit:latest
+    container_name: gw-mailpit
+    ports:
+      - "1025:1025"
+      - "8025:8025"

@@ -1,0 +1,14 @@
+// =============================================================================
+// 글로벌 멀티법인 그룹웨어 멀티모듈 Gradle 설정 (v2 — 8개 GitHub 실소스 패턴 통합)
+// =============================================================================
+rootProject.name = 'global-groupware-platform'
+
+include(
+    'libs:common-authz',
+    'services:layer1-api-gateway',
+    'services:layer2-portal-bff',
+    'services:layer3-hr-erp-sync',
+    'services:layer3-approval-service',
+    'services:layer3-board-service',
+    'services:layer3-mail-service'
+)

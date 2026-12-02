@@ -1,0 +1,14 @@
+.gradle/
+build/
+out/
+*.class
+*.jar
+!gradle-wrapper.jar
+frontend/portal-web/node_modules/
+frontend/portal-web/dist/
+.env
+.env.local
+.idea/
+*.iml
+.vscode/
+.DS_Store
