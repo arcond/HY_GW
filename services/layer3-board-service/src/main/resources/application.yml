@@ -1,0 +1,8 @@
+server: { port: 8083 }
+spring:
+  application: { name: layer3-board-service }
+  datasource:
+    url: jdbc:postgresql://localhost:5432/groupware
+    username: gw_app_user
+    password: gw_dev_password
+  jackson: { time-zone: UTC }

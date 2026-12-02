@@ -1,0 +1,10 @@
+server: { port: 8082 }
+spring:
+  application: { name: layer3-approval-service }
+  datasource:
+    url: jdbc:postgresql://localhost:5432/groupware
+    username: gw_app_user
+    password: gw_dev_password
+  jpa:
+    hibernate: { ddl-auto: validate }
+  jackson: { time-zone: UTC }

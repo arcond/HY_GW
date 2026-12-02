@@ -1,0 +1,12 @@
+server: { port: 8084 }
+spring:
+  application: { name: layer3-mail-service }
+  mail: { host: localhost, port: 1025 }
+groupware:
+  mail:
+    provider: mailpit # 운영 전환 시 'm365'
+    m365:
+      graph-base-url: https://graph.microsoft.com/v1.0
+      tenant-id: "${M365_TENANT_ID:replace-with-tenant-id}"
+      client-id: "${M365_CLIENT_ID:replace-with-client-id}"
+      client-secret: "${M365_CLIENT_SECRET:replace-with-secret}"

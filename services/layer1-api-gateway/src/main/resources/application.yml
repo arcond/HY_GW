@@ -1,0 +1,25 @@
+server:
+  port: 8080
+spring:
+  application:
+    name: layer1-api-gateway
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: http://localhost:8088/realms/global-groupware
+  cloud:
+    gateway:
+      routes:
+        - id: portal-bff-route
+          uri: http://localhost:8081
+          predicates: [ "Path=/bff/**" ]
+        - id: approval-service-route
+          uri: http://localhost:8082
+          predicates: [ "Path=/api/v1/approvals/**,/api/v1/admin/approval-forms/**" ]
+        - id: board-service-route
+          uri: http://localhost:8083
+          predicates: [ "Path=/api/v1/boards/**,/api/v1/admin/boards/**" ]
+        - id: mail-service-route
+          uri: http://localhost:8084
+          predicates: [ "Path=/api/v1/mail/**" ]
