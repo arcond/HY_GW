@@ -7,7 +7,7 @@ spring:
     oauth2:
       resourceserver:
         jwt:
-          issuer-uri: http://localhost:8088/realms/global-groupware
+          issuer-uri: "${KEYCLOAK_ISSUER_URI:http://localhost:8088/realms/global-groupware}"
   cloud:
     gateway:
       routes:
@@ -23,3 +23,7 @@ spring:
         - id: mail-service-route
           uri: http://localhost:8084
           predicates: [ "Path=/api/v1/mail/**" ]
+groupware:
+  security:
+    # X-Forwarded-For / X-Edge-Region 을 신뢰할 Edge 프록시 대역 (예: 중국/베트남 Edge nginx)
+    trusted-proxies: "${GROUPWARE_TRUSTED_PROXIES:}"

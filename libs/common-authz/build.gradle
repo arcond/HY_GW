@@ -2,4 +2,6 @@ dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-aop:3.4.0'
     implementation 'org.springframework.boot:spring-boot-starter-web:3.4.0'
     implementation 'org.springframework.boot:spring-boot-starter-data-jpa:3.4.0'
+    // 인증 주체는 Spring Security가 검증한 OIDC 세션 또는 JWT에서만 가져온다 (헤더 신뢰 금지)
+    implementation 'org.springframework.boot:spring-boot-starter-oauth2-resource-server:3.4.0'
 }

@@ -1,9 +1,16 @@
 package com.groupware.authz.web;
 
 import com.groupware.authz.model.AuthContext;
+import com.groupware.authz.security.ClientNetworkResolver;
+import com.groupware.authz.security.UserDirectory;
 import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.core.MethodParameter;
 import org.springframework.http.HttpStatus;
+import org.springframework.security.authentication.AnonymousAuthenticationToken;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.security.oauth2.core.OAuth2AuthenticatedPrincipal;
+import org.springframework.security.oauth2.server.resource.authentication.AbstractOAuth2TokenAuthenticationToken;
 import org.springframework.stereotype.Component;
 import org.springframework.web.bind.support.WebDataBinderFactory;
 import org.springframework.web.context.request.NativeWebRequest;
@@ -11,19 +18,28 @@ import org.springframework.web.method.support.HandlerMethodArgumentResolver;
 import org.springframework.web.method.support.ModelAndViewContainer;
 import org.springframework.web.server.ResponseStatusException;
 
-import java.util.Arrays;
-import java.util.Set;
-import java.util.UUID;
-import java.util.stream.Collectors;
+import java.util.*;
 
 /**
- * [click2approve IAccessScopeProvider 패턴 반영]
- * 1계층 Gateway + 2계층 BFF가 주입한 검증 헤더/JWT 클레임을 읽어
- * 3계층 컨트롤러의 AuthContext 파라미터에 자동으로 바인딩합니다.
- * - 인증 헤더가 누락된 직접 우회 호출은 401 Unauthorized로 즉시 차단합니다.
+ * [AuthContext 바인딩 — 검증된 인증 주체 + ERP 디렉터리 기반]
+ * - 사용자 식별은 Spring Security가 검증한 OIDC 세션(BFF) 또는 Bearer JWT(3계층 서비스)에서만 가져온다.
+ *   X-Auth-User-Id, X-User-Roles, X-Allowed-Companies 등 클라이언트가 보낸 신원/권한 헤더는 읽지 않는다.
+ * - 법인·부서·직책은 ERP SSOT(UserDirectory)에서 계산하며, 퇴사·미등록 사용자는 403으로 차단한다.
+ * - X-Active-Company는 "겸직 법인 선택" 용도로만 읽고, 사용자의 유효 법인 목록에 없으면 403.
+ * - 사내망 여부·클라이언트 IP는 ClientNetworkResolver가 서버 측에서 계산한다.
  */
 @Component
 public class AuthContextArgumentResolver implements HandlerMethodArgumentResolver {
+
+    private static final String DEFAULT_ROLE = "EMPLOYEE";
+
+    private final UserDirectory userDirectory;
+    private final ClientNetworkResolver networkResolver;
+
+    public AuthContextArgumentResolver(UserDirectory userDirectory, ClientNetworkResolver networkResolver) {
+        this.userDirectory = userDirectory;
+        this.networkResolver = networkResolver;
+    }
 
     @Override
     public boolean supportsParameter(MethodParameter parameter) {
@@ -42,36 +58,81 @@ public class AuthContextArgumentResolver implements HandlerMethodArgumentResolve
             throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "요청 컨텍스트를 확인할 수 없습니다.");
         }
 
-        String userId = req.getHeader("X-Auth-User-Id");
-        if (userId == null || userId.isBlank()) {
-            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "Gateway/BFF 인증 헤더가 누락되었습니다.");
+        Map<String, Object> claims = authenticatedClaims();
+        String userId = stringClaim(claims, "preferred_username");
+        if (userId == null) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "인증 토큰에 사용자 식별자가 없습니다.");
         }
 
-        String erpEmpNo = defaultIfBlank(req.getHeader("X-Auth-Erp-EmpNo"), userId);
-        String activeCompany = defaultIfBlank(req.getHeader("X-Active-Company"), "KR");
-        Set<String> allowedCompanies = splitToSet(defaultIfBlank(req.getHeader("X-Allowed-Companies"), activeCompany));
-        String activeDept = defaultIfBlank(req.getHeader("X-Active-Dept-Id"), "DEPT-DEFAULT");
-        Set<String> roles = splitToSet(defaultIfBlank(req.getHeader("X-User-Roles"), "EMPLOYEE"));
-        String employmentType = defaultIfBlank(req.getHeader("X-Employment-Type"), "REGULAR");
-        String sourceIp = defaultIfBlank(req.getHeader("X-Client-IP"), req.getRemoteAddr());
-        String edgeRegion = defaultIfBlank(req.getHeader("X-Edge-Region"), "KR_HQ");
-        boolean internalNet = Boolean.parseBoolean(defaultIfBlank(req.getHeader("X-Internal-Network"), "false"));
-        String traceId = defaultIfBlank(req.getHeader("X-Trace-Id"), UUID.randomUUID().toString());
+        UserDirectory.UserProfile profile = userDirectory.findActiveUser(userId)
+            .orElseThrow(() -> new ResponseStatusException(HttpStatus.FORBIDDEN, "ERP에 등록된 재직 사용자가 아닙니다."));
+
+        String requested = req.getHeader("X-Active-Company");
+        String activeCompany = (requested == null || requested.isBlank())
+            ? profile.primaryCompany()
+            : requested.trim().toUpperCase(Locale.ROOT);
+        if (!profile.companies().contains(activeCompany)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "겸직 배정되지 않은 법인입니다: " + activeCompany);
+        }
+
+        Set<String> roles = new HashSet<>();
+        roles.add(DEFAULT_ROLE);
+        roles.addAll(idpRoles(claims));
+        roles.addAll(profile.rolesByCompany().getOrDefault(activeCompany, Set.of()));
+
+        ClientNetworkResolver.ClientNetwork net = networkResolver.resolve(req);
+        String traceHeader = req.getHeader("X-Trace-Id");
+        String traceId = (traceHeader != null && traceHeader.matches("^[A-Za-z0-9-]{8,64}$"))
+            ? traceHeader : UUID.randomUUID().toString();
 
         return new AuthContext(
-            userId, erpEmpNo, activeCompany, allowedCompanies, activeDept,
-            roles, employmentType, sourceIp, edgeRegion, internalNet, traceId
+            userId,
+            profile.erpEmpNo(),
+            activeCompany,
+            profile.companies(),
+            profile.deptByCompany().getOrDefault(activeCompany, "UNASSIGNED"),
+            Collections.unmodifiableSet(roles),
+            profile.employmentType(),
+            net.clientIp(),
+            net.edgeRegion(),
+            net.internalNetwork(),
+            traceId
         );
     }
 
-    private String defaultIfBlank(String val, String fallback) {
-        return (val == null || val.isBlank()) ? fallback : val.trim();
+    /** 인증된 OIDC 사용자(세션) 또는 검증된 JWT의 클레임을 반환한다. 그 외에는 401. */
+    private Map<String, Object> authenticatedClaims() {
+        Authentication auth = SecurityContextHolder.getContext().getAuthentication();
+        if (auth == null || !auth.isAuthenticated() || auth instanceof AnonymousAuthenticationToken) {
+            throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "로그인이 필요합니다.");
+        }
+        if (auth instanceof AbstractOAuth2TokenAuthenticationToken<?> tokenAuth) {
+            return tokenAuth.getTokenAttributes();
+        }
+        if (auth.getPrincipal() instanceof OAuth2AuthenticatedPrincipal principal) {
+            return principal.getAttributes();
+        }
+        throw new ResponseStatusException(HttpStatus.UNAUTHORIZED, "지원하지 않는 인증 방식입니다.");
     }
 
-    private Set<String> splitToSet(String csv) {
-        return Arrays.stream(csv.split(","))
-            .map(String::trim)
-            .filter(s -> !s.isEmpty())
-            .collect(Collectors.toSet());
+    /** Keycloak 전역 역할: "roles" 매퍼 클레임 또는 기본 realm_access.roles */
+    private Set<String> idpRoles(Map<String, Object> claims) {
+        Set<String> roles = new HashSet<>();
+        addAll(roles, claims.get("roles"));
+        if (claims.get("realm_access") instanceof Map<?, ?> realmAccess) {
+            addAll(roles, realmAccess.get("roles"));
+        }
+        return roles;
+    }
+
+    private static void addAll(Set<String> target, Object value) {
+        if (value instanceof Collection<?> col) {
+            col.forEach(v -> { if (v != null) target.add(String.valueOf(v)); });
+        }
+    }
+
+    private static String stringClaim(Map<String, Object> claims, String name) {
+        Object v = claims.get(name);
+        return (v instanceof String s && !s.isBlank()) ? s : null;
     }
 }

@@ -1,13 +1,20 @@
 server:
   port: 8080
+  servlet:
+    session:
+      cookie:
+        http-only: true
+        same-site: lax
+        secure: "${GROUPWARE_COOKIE_SECURE:false}" # 운영 HTTPS 환경에서는 반드시 true
 
 spring:
   application:
     name: global-groupware-live-runtime
   datasource:
     url: "${SPRING_DATASOURCE_URL:jdbc:postgresql://postgres:5432/groupware}"
-    username: "${SPRING_DATASOURCE_USERNAME:gw_app_user}"
-    password: "${SPRING_DATASOURCE_PASSWORD:gw_dev_password}"
+    # 슈퍼유저/테이블 소유자가 아닌 RLS 적용 앱 전용 계정 (infra/db/06_app_role.sh)
+    username: "${SPRING_DATASOURCE_USERNAME:gw_app}"
+    password: "${SPRING_DATASOURCE_PASSWORD}"
   jpa:
     hibernate:
       ddl-auto: none
@@ -16,7 +23,32 @@ spring:
     port: "${SPRING_MAIL_PORT:1025}"
   jackson:
     time-zone: UTC
+  security:
+    oauth2:
+      client:
+        registration:
+          keycloak:
+            client-id: "${KEYCLOAK_CLIENT_ID:portal-bff}"
+            client-secret: "${KEYCLOAK_CLIENT_SECRET}"
+            authorization-grant-type: authorization_code
+            scope: openid,profile,email
+            redirect-uri: "${GROUPWARE_PUBLIC_BASE_URL:http://localhost:5173}/login/oauth2/code/{registrationId}"
+        provider:
+          keycloak:
+            # 브라우저가 이동하는 주소(외부)와 백엔드가 직접 호출하는 주소(컨테이너 내부)를 분리
+            authorization-uri: "${KEYCLOAK_BROWSER_URL:http://localhost:8088}/realms/global-groupware/protocol/openid-connect/auth"
+            token-uri: "${KEYCLOAK_INTERNAL_URL:http://keycloak:8080}/realms/global-groupware/protocol/openid-connect/token"
+            jwk-set-uri: "${KEYCLOAK_INTERNAL_URL:http://keycloak:8080}/realms/global-groupware/protocol/openid-connect/certs"
+            user-info-uri: "${KEYCLOAK_INTERNAL_URL:http://keycloak:8080}/realms/global-groupware/protocol/openid-connect/userinfo"
+            user-name-attribute: preferred_username
 
 groupware:
+  security:
+    mode: bff
+    frontend-url: "${GROUPWARE_PUBLIC_BASE_URL:http://localhost:5173}/"
+    # 직전 홉이 이 대역일 때만 X-Forwarded-For / X-Edge-Region을 신뢰 (예: Gateway, Edge 프록시)
+    trusted-proxies: "${GROUPWARE_TRUSTED_PROXIES:}"
+    # 사내망/VPN으로 인정할 클라이언트 IP 대역. 비우면 모든 접속을 사외망으로 처리
+    internal-networks: "${GROUPWARE_INTERNAL_NETWORKS:}"
   mailpit:
     api-url: "${MAILPIT_API_URL:http://mailpit:8025/api/v1}"

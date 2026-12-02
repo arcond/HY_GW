@@ -13,7 +13,20 @@ ON CONFLICT DO NOTHING;
 
 INSERT INTO erp_users (user_id, erp_emp_no, primary_company, full_name, work_email, employment_type, account_status, preferred_tz) VALUES
     ('admin.kr', 'ERP-2020001', 'KR', '김관리자 (겸직)', 'admin.kr@company.local', 'REGULAR', 'ACTIVE', 'Asia/Seoul'),
-    ('ceo.kr',   'ERP-2015001', 'KR', '이대표', 'ceo.kr@company.local', 'REGULAR', 'ACTIVE', 'Asia/Seoul')
+    ('ceo.kr',   'ERP-2015001', 'KR', '이대표', 'ceo.kr@company.local', 'REGULAR', 'ACTIVE', 'Asia/Seoul'),
+    ('staff.kr', 'ERP-2023001', 'KR', '박사원', 'staff.kr@company.local', 'REGULAR', 'ACTIVE', 'Asia/Seoul'),
+    ('staff.vn', 'ERP-VN23001', 'VN', 'Nguyen Staff', 'staff.vn@company.local', 'REGULAR', 'ACTIVE', 'Asia/Ho_Chi_Minh')
+ON CONFLICT DO NOTHING;
+
+-- 겸직/직책 배정 (권한의 원천: 법인 접근·부서·직책 역할은 이 테이블에서 계산된다)
+INSERT INTO user_dept_assignments (user_id, company_code, dept_id, position_role, is_primary) VALUES
+    ('admin.kr', 'KR', 'DEPT-KR-IT',  'DEPT_HEAD',   TRUE),
+    ('admin.kr', 'VN', 'DEPT-VN-OPS', 'DEPT_HEAD',   FALSE),
+    ('admin.kr', 'CN', 'DEPT-CN-OPS', 'DEPT_HEAD',   FALSE),
+    ('admin.kr', 'ID', 'DEPT-ID-OPS', 'DEPT_HEAD',   FALSE),
+    ('ceo.kr',   'KR', 'DEPT-KR-HR',  'ENTITY_HEAD', TRUE),
+    ('staff.kr', 'KR', 'DEPT-KR-IT',  'EMPLOYEE',    TRUE),
+    ('staff.vn', 'VN', 'DEPT-VN-OPS', 'EMPLOYEE',    TRUE)
 ON CONFLICT DO NOTHING;
 
 INSERT INTO approval_form_categories (category_id, company_code, category_code, category_name, sort_order) VALUES

@@ -1,5 +1,7 @@
 package com.groupware.hrsync;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.groupware.authz.outbox.EventOutboxEntity;
 import com.groupware.authz.outbox.EventOutboxRepository;
 import org.slf4j.Logger;
@@ -23,15 +25,17 @@ public class ErpSyncService {
     private static final Logger log = LoggerFactory.getLogger(ErpSyncService.class);
     private final JdbcTemplate jdbcTemplate;
     private final EventOutboxRepository outboxRepository;
+    private final ObjectMapper objectMapper;
 
-    public ErpSyncService(JdbcTemplate jdbcTemplate, EventOutboxRepository outboxRepository) {
+    public ErpSyncService(JdbcTemplate jdbcTemplate, EventOutboxRepository outboxRepository, ObjectMapper objectMapper) {
         this.jdbcTemplate = jdbcTemplate;
         this.outboxRepository = outboxRepository;
+        this.objectMapper = objectMapper;
     }
 
     @Scheduled(cron = "0 */10 * * * *", zone = "UTC")
     @Transactional
-    public void syncFromErpView() {
+    public void syncFromErpView() throws JsonProcessingException {
         log.info("[ERP-SSOT] ERP 계정·겸직 조직도 동기화 배치 시작 (UTC)");
         // 실제 ERP DB 연동 시 아래 View 쿼리를 사내 ERP 스키마에 맞춰 매핑합니다.
         List<Map<String, Object>> retiredUsers = jdbcTemplate.queryForList(
@@ -43,7 +47,7 @@ public class ErpSyncService {
                 .aggregateType("ERP_USER")
                 .aggregateId(String.valueOf(row.get("user_id")))
                 .eventType("USER_RETIRED_REVOKE_ALL")
-                .payloadJson("{"workEmail":"" + row.get("work_email") + ""}")
+                .payloadJson(objectMapper.writeValueAsString(Map.of("workEmail", String.valueOf(row.get("work_email")))))
                 .build());
         }
     }

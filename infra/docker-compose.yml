@@ -1,18 +1,22 @@
+# 비밀값은 infra/.env (git 제외)에서 읽는다. 처음 실행 전 infra/.env.example 을 복사해 값을 채운다.
 services:
   postgres:
     image: postgres:16-alpine
     container_name: gw-postgres
     environment:
       POSTGRES_DB: groupware
-      POSTGRES_USER: gw_app_user
-      POSTGRES_PASSWORD: gw_dev_password
+      # 스키마 소유자(슈퍼유저) — 마이그레이션/초기화 전용. 애플리케이션은 이 계정을 쓰지 않는다.
+      POSTGRES_USER: gw_owner
+      POSTGRES_PASSWORD: "${GW_DB_OWNER_PASSWORD:?infra/.env에 GW_DB_OWNER_PASSWORD 필요}"
+      # 애플리케이션 전용 RLS 적용 계정 비밀번호 (db/06_app_role.sh에서 사용)
+      GW_APP_DB_PASSWORD: "${GW_APP_DB_PASSWORD:?infra/.env에 GW_APP_DB_PASSWORD 필요}"
       TZ: UTC
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - ./db:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U gw_app_user -d groupware"]
+      test: ["CMD-SHELL", "pg_isready -U gw_owner -d groupware"]
       interval: 5s
       timeout: 3s
       retries: 10
@@ -21,15 +25,21 @@ services:
     image: redis:7-alpine
     container_name: gw-redis
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
 
   keycloak:
     image: quay.io/keycloak/keycloak:26.0
     container_name: gw-keycloak
     command: start-dev --import-realm
     environment:
-      KEYCLOAK_ADMIN: admin
-      KEYCLOAK_ADMIN_PASSWORD: admin
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: "${KEYCLOAK_ADMIN_PASSWORD:?infra/.env에 KEYCLOAK_ADMIN_PASSWORD 필요}"
+      # 브라우저용 주소는 고정하고, 백엔드는 컨테이너 내부 주소(keycloak:8080)로 토큰을 교환한다.
+      KC_HOSTNAME: http://localhost:8088
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      # realm-groupware.json 의 ${...} 자리표시자 값
+      KEYCLOAK_CLIENT_SECRET: "${KEYCLOAK_CLIENT_SECRET:?infra/.env에 KEYCLOAK_CLIENT_SECRET 필요}"
+      GW_DEMO_USER_PASSWORD: "${GW_DEMO_USER_PASSWORD:?infra/.env에 GW_DEMO_USER_PASSWORD 필요}"
       TZ: UTC
     ports:
       - "8088:8080"
@@ -40,10 +50,10 @@ services:
     image: axllent/mailpit:latest
     container_name: gw-mailpit
     ports:
-      - "1025:1025"
-      - "8025:8025"
+      - "127.0.0.1:1025:1025"
+      - "127.0.0.1:8025:8025"
 
-  # 실제 Spring Boot 3.4 백엔드 (PostgreSQL RLS + Mailpit SMTP/REST + common-authz 연동)
+  # 실제 Spring Boot 3.4 백엔드 (Keycloak OIDC 세션 + PostgreSQL RLS + Mailpit + common-authz)
   backend:
     build:
       context: ..
@@ -54,12 +64,21 @@ services:
         condition: service_healthy
       mailpit:
         condition: service_started
+      keycloak:
+        condition: service_started
     environment:
       SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/groupware
-      SPRING_DATASOURCE_USERNAME: gw_app_user
-      SPRING_DATASOURCE_PASSWORD: gw_dev_password
+      SPRING_DATASOURCE_USERNAME: gw_app
+      SPRING_DATASOURCE_PASSWORD: "${GW_APP_DB_PASSWORD}"
       SPRING_MAIL_HOST: mailpit
       SPRING_MAIL_PORT: 1025
       MAILPIT_API_URL: http://mailpit:8025/api/v1
+      KEYCLOAK_CLIENT_SECRET: "${KEYCLOAK_CLIENT_SECRET}"
+      KEYCLOAK_BROWSER_URL: http://localhost:8088
+      KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      GROUPWARE_PUBLIC_BASE_URL: http://localhost:5173
+      # 로컬 개발: Docker 호스트(Vite 프록시)에서 들어오는 접속을 사내망으로 간주
+      GROUPWARE_INTERNAL_NETWORKS: "${GROUPWARE_INTERNAL_NETWORKS:-127.0.0.0/8,172.16.0.0/12,192.168.0.0/16}"
+      GROUPWARE_TRUSTED_PROXIES: "${GROUPWARE_TRUSTED_PROXIES:-}"
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"

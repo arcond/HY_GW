@@ -1,6 +1,7 @@
 plugins { id 'org.springframework.boot' }
 dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-web'
-    implementation 'org.springframework.boot:spring-boot-starter-jdbc'
+    implementation 'org.springframework.boot:spring-boot-starter-data-jpa' // EventOutboxRepository(JPA) 사용
+    runtimeOnly 'org.postgresql:postgresql'
     implementation project(':libs:common-authz')
 }

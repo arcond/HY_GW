@@ -14,6 +14,7 @@ import org.springframework.http.*;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
+import org.springframework.security.web.csrf.CsrfToken;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.client.RestClient;
@@ -56,6 +57,25 @@ public class LivePortalApiController {
         this.objectMapper = objectMapper;
     }
 
+    private static final Set<String> SECURITY_LEVELS = Set.of("PUBLIC", "INTERNAL", "CONFIDENTIAL");
+    private static final Set<String> DECISION_TYPES = Set.of("APPROVE", "REJECT", "DELEGATE", "ARBITRARY");
+
+    /** 로그인 사용자 정보 (서버가 계산한 법인/역할/접속망). 프론트는 이 값으로만 UI를 구성한다. */
+    @GetMapping("/me")
+    @RequireGroupwareAuthz(resource = "USER_PROFILE", action = "READ") // 활성 법인 격리 사전 검사 + 중앙 감사 로그(CENTRAL_AUDIT_LOG) 기록
+    public Map<String, Object> me(AuthContext ctx, CsrfToken csrfToken) {
+        if (csrfToken != null) csrfToken.getToken(); // XSRF-TOKEN 쿠키 발급 보장
+        return Map.of(
+            "userId", ctx.userId(),
+            "activeCompany", ctx.activeCompanyCode(),
+            "allowedCompanies", new TreeSet<>(ctx.allowedCompanies()),
+            "deptId", ctx.activeDeptId(),
+            "roles", new TreeSet<>(ctx.roles()),
+            "employmentType", ctx.employmentType(),
+            "internalNetwork", ctx.internalNetwork()
+        );
+    }
+
     @GetMapping("/health")
     public Map<String, Object> health() {
         Integer one = jdbc.queryForObject("SELECT 1", Integer.class);
@@ -67,7 +87,7 @@ public class LivePortalApiController {
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "READ")
     public List<Map<String, Object>> listApprovalForms(AuthContext ctx) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
+        rlsAudit.applyRls(ctx);
         return jdbc.queryForList(
             "SELECT form_id, company_code, form_code, form_name, workflow_type, min_security_level, created_at_utc " +
             "FROM approval_form_templates WHERE active_yn = TRUE AND company_code IN ('ALL', ?) ORDER BY form_id ASC",
@@ -79,8 +99,10 @@ public class LivePortalApiController {
     @Transactional
     @RequireGroupwareAuthz(resource = "APPROVAL_FORM", action = "ADMIN_MANAGE")
     public Map<String, Object> createApprovalForm(AuthContext ctx, @RequestBody Map<String, Object> req) throws Exception {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
-        String company = String.valueOf(req.getOrDefault("companyCode", ctx.activeCompanyCode()));
+        rlsAudit.applyRls(ctx);
+        String company = String.valueOf(req.getOrDefault("companyCode", ctx.activeCompanyCode())).trim().toUpperCase(Locale.ROOT);
+        // 관리자는 현재 활성 법인 양식만 추가 가능. 전사 공통(ALL)은 SYSTEM_ADMIN만.
+        authorizeResource(ctx, "APPROVAL_FORM", "ADMIN_MANAGE", Map.of("company_code", company));
         String formCode = String.valueOf(req.get("formCode")).toUpperCase();
         String formName = String.valueOf(req.get("formName"));
         String wfType = String.valueOf(req.getOrDefault("workflowType", "STANDARD"));
@@ -103,7 +125,7 @@ public class LivePortalApiController {
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "READ")
     public List<Map<String, Object>> listApprovalDocs(AuthContext ctx) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
+        rlsAudit.applyRls(ctx);
         List<Map<String, Object>> docs = jdbc.queryForList(
             "SELECT d.doc_id, d.doc_no, d.company_code, d.dept_id, d.form_id, f.form_name, d.drafter_user_id, d.title, " +
             "d.payload_json::text AS payload_json, d.security_level, d.status, d.current_step_order, d.created_at_utc " +
@@ -127,11 +149,24 @@ public class LivePortalApiController {
     @Transactional
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "CREATE")
     public Map<String, Object> draftDocument(AuthContext ctx, @RequestBody Map<String, Object> req) throws Exception {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
-        Long formId = ((Number) req.get("formId")).longValue();
+        rlsAudit.applyRls(ctx);
+        if (!(req.get("formId") instanceof Number formNo)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "formId가 필요합니다.");
+        }
+        Long formId = formNo.longValue();
+        Integer usableForm = jdbc.queryForObject(
+            "SELECT COUNT(*) FROM approval_form_templates WHERE form_id = ? AND active_yn = TRUE AND company_code IN ('ALL', ?)",
+            Integer.class, formId, ctx.activeCompanyCode()
+        );
+        if (usableForm == null || usableForm == 0) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "현재 법인에서 사용할 수 없는 결재 양식입니다.");
+        }
         String title = String.valueOf(req.get("title"));
         String content = String.valueOf(req.getOrDefault("content", ""));
-        String secLevel = String.valueOf(req.getOrDefault("securityLevel", "INTERNAL"));
+        String secLevel = String.valueOf(req.getOrDefault("securityLevel", "INTERNAL")).toUpperCase(Locale.ROOT);
+        if (!SECURITY_LEVELS.contains(secLevel)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "허용되지 않은 보안등급입니다.");
+        }
         String docNo = ctx.activeCompanyCode() + "-2026-" + String.format("%05d", (int) (System.currentTimeMillis() % 100000));
         String payloadJson = objectMapper.writeValueAsString(Map.of("content", content));
 
@@ -164,31 +199,77 @@ public class LivePortalApiController {
     @Transactional
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "APPROVE")
     public Map<String, Object> decideDocument(AuthContext ctx, @PathVariable Long docId, @RequestBody Map<String, Object> req) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
-        String action = String.valueOf(req.getOrDefault("decisionType", "APPROVE")).toUpperCase();
-        String comment = String.valueOf(req.getOrDefault("comment", "처리 완료"));
+        rlsAudit.applyRls(ctx);
+        String action = String.valueOf(req.getOrDefault("decisionType", "")).trim().toUpperCase(Locale.ROOT);
+        if (!DECISION_TYPES.contains(action)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "허용되지 않은 결재 처리 유형입니다: " + action);
+        }
+        Object rawComment = req.get("comment");
+        String comment = rawComment == null ? "" : String.valueOf(rawComment);
 
-        Map<String, Object> doc = jdbc.queryForMap(
-            "SELECT doc_no, company_code, title, status, current_step_order, security_level FROM approval_documents WHERE doc_id = ?",
-            docId
+        // 1) 활성 법인 문서만, 동시 처리 방지를 위해 행 잠금
+        List<Map<String, Object>> docs = jdbc.queryForList(
+            "SELECT d.doc_no, d.company_code, d.status, d.current_step_order, d.security_level, f.workflow_type " +
+            "FROM approval_documents d JOIN approval_form_templates f ON f.form_id = d.form_id " +
+            "WHERE d.doc_id = ? AND d.company_code = ? FOR UPDATE OF d",
+            docId, ctx.activeCompanyCode()
         );
+        if (docs.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "결재 문서를 찾을 수 없습니다.");
+        }
+        Map<String, Object> doc = docs.get(0);
+        String docCompany = String.valueOf(doc.get("company_code"));
         String prevStatus = String.valueOf(doc.get("status"));
+        String securityLevel = String.valueOf(doc.get("security_level"));
         int currentOrder = ((Number) doc.get("current_step_order")).intValue();
-        Integer totalSteps = jdbc.queryForObject("SELECT COUNT(*) FROM approval_line_steps WHERE doc_id = ?", Integer.class, docId);
-        int maxOrder = totalSteps != null ? totalSteps : 1;
+
+        // 2) 진행 중 문서만 처리 (완료/반려 문서 재처리 차단)
+        if (!"IN_PROGRESS".equals(prevStatus)) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "이미 처리가 완료된 결재 문서입니다.");
+        }
+
+        List<Map<String, Object>> steps = jdbc.queryForList(
+            "SELECT approver_user_id, decision_status FROM approval_line_steps WHERE doc_id = ? AND step_order = ? FOR UPDATE",
+            docId, currentOrder
+        );
+        if (steps.isEmpty() || !"PENDING".equals(String.valueOf(steps.get(0).get("decision_status")))) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "현재 결재 단계가 유효하지 않습니다.");
+        }
+        String approver = String.valueOf(steps.get(0).get("approver_user_id"));
+
+        // 3) 현재 단계 지정 결재자 본인 또는 유효 기간·보안등급 범위 안의 대결자만 처리 가능
+        boolean isDesignated = approver.equals(ctx.userId());
+        boolean isAgent = !isDesignated && hasValidAgency(docCompany, approver, ctx.userId(), securityLevel);
+        List<String> actors = isAgent ? List.of(approver, ctx.userId()) : List.of(approver);
+        authorizeResource(ctx, "APPROVAL_DOC", "APPROVE", Map.of(
+            "company_code", docCompany,
+            "security_level", securityLevel,
+            "approver_ids", actors,
+            "authorized_user_ids", actors,
+            "resource_id", String.valueOf(docId)
+        ));
+
+        if ("DELEGATE".equals(action) && !isAgent) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "대결 처리는 위임받은 대결자만 할 수 있습니다.");
+        }
+        // 전결: 지정 결재자 본인만, CRITICAL 워크플로우 양식은 전결 불가 (잠정 규칙 — 양식별 전결 규정 도입 시 교체)
+        if ("ARBITRARY".equals(action) && (!isDesignated || "CRITICAL".equals(String.valueOf(doc.get("workflow_type"))))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "이 문서는 전결 처리할 수 없습니다.");
+        }
 
         String stepStatus = switch (action) {
             case "REJECT" -> "REJECTED";
-            case "DELEGATE" -> "DELEGATED";
             case "ARBITRARY" -> "ARBITRARY_APPROVED";
-            default -> "APPROVED";
+            default -> isAgent ? "DELEGATED" : "APPROVED";
         };
         jdbc.update(
             "UPDATE approval_line_steps SET decision_status = ?, acted_by_user_id = ?, comment = ?, decided_at_utc = (NOW() AT TIME ZONE 'UTC') " +
-            "WHERE doc_id = ? AND step_order = ?",
-            stepStatus, ctx.userId(), comment, docId, currentOrder
+            "WHERE doc_id = ? AND step_order = ? AND decision_status = 'PENDING'",
+            stepStatus, isAgent ? ctx.userId() : null, comment, docId, currentOrder
         );
 
+        Integer lastOrder = jdbc.queryForObject("SELECT MAX(step_order) FROM approval_line_steps WHERE doc_id = ?", Integer.class, docId);
+        int maxOrder = lastOrder != null ? lastOrder : currentOrder;
         String nextStatus = prevStatus;
         int nextOrder = currentOrder;
         if ("REJECT".equals(action)) {
@@ -200,12 +281,13 @@ public class LivePortalApiController {
         }
 
         jdbc.update(
-            "UPDATE approval_documents SET status = ?, current_step_order = ?, completed_at_utc = CASE WHEN ? IN ('APPROVED','REJECTED') THEN (NOW() AT TIME ZONE 'UTC') ELSE NULL END WHERE doc_id = ?",
+            "UPDATE approval_documents SET status = ?, current_step_order = ?, completed_at_utc = CASE WHEN ? IN ('APPROVED','REJECTED') THEN (NOW() AT TIME ZONE 'UTC') ELSE NULL END " +
+            "WHERE doc_id = ? AND status = 'IN_PROGRESS'",
             nextStatus, nextOrder, nextStatus, docId
         );
         jdbc.update(
             "INSERT INTO approval_histories (doc_id, company_code, actor_user_id, action_type, step_order, from_status, to_status, comments) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            docId, ctx.activeCompanyCode(), ctx.userId(), action, currentOrder, prevStatus, nextStatus, comment
+            docId, docCompany, ctx.userId(), action, currentOrder, prevStatus, nextStatus, comment
         );
 
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), action, "ALLOW");
@@ -214,27 +296,73 @@ public class LivePortalApiController {
         return Map.of("docId", docId, "status", nextStatus, "stepStatus", stepStatus);
     }
 
+    /** 대결 위임: 같은 법인, 활성, 유효기간 내, 위임 범위(agency_scope)가 문서 보안등급 이상인 경우만 인정 */
+    private boolean hasValidAgency(String company, String granter, String agent, String docSecurityLevel) {
+        List<String> scopes = jdbc.queryForList(
+            "SELECT agency_scope FROM approval_agencies WHERE company_code = ? AND granter_user_id = ? AND agency_user_id = ? " +
+            "AND active_yn = TRUE AND valid_from_utc <= NOW() AND valid_to_utc > NOW()",
+            String.class, company, granter, agent
+        );
+        int required = securityRank(docSecurityLevel, 2);
+        return scopes.stream().anyMatch(scope -> securityRank(scope, 0) >= required);
+    }
+
+    private static int securityRank(String level, int unknownRank) {
+        if (level == null) return unknownRank;
+        return switch (level.toUpperCase(Locale.ROOT)) {
+            case "PUBLIC" -> 0;
+            case "INTERNAL" -> 1;
+            case "CONFIDENTIAL" -> 2;
+            default -> unknownRank;
+        };
+    }
+
+    /** DB에서 조회한 리소스 속성으로 정책을 재판정한다. 요청 본문 값은 넣지 않는다. */
+    private void authorizeResource(AuthContext ctx, String resourceType, String action, Map<String, Object> attrs) {
+        AuthzDecision decision = policyEvaluator.evaluate(ctx, resourceType, action, attrs);
+        if (!decision.allowed()) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, decision.message());
+        }
+    }
+
     @GetMapping("/approvals/documents/{docId}/pdf")
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "DOWNLOAD")
     public ResponseEntity<byte[]> exportApprovalPdf(AuthContext ctx, @PathVariable Long docId) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
-        Map<String, Object> doc = jdbc.queryForMap(
+        rlsAudit.applyRls(ctx);
+        List<Map<String, Object>> docs = jdbc.queryForList(
             "SELECT doc_id, doc_no, company_code, title, security_level, status, drafter_user_id, payload_json::text AS payload_json, created_at_utc " +
-            "FROM approval_documents WHERE doc_id = ?",
-            docId
+            "FROM approval_documents WHERE doc_id = ? AND company_code = ?",
+            docId, ctx.activeCompanyCode()
         );
+        if (docs.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "결재 문서를 찾을 수 없습니다.");
+        }
+        Map<String, Object> doc = docs.get(0);
+
+        // 열람 인가자 = 기안자 + 결재선 지정 결재자 + 실제 처리한 대결자 (요청자 본인을 임의로 넣지 않는다)
+        Set<String> authorizedUsers = new HashSet<>();
+        authorizedUsers.add(String.valueOf(doc.get("drafter_user_id")));
+        jdbc.queryForList("SELECT approver_user_id, acted_by_user_id FROM approval_line_steps WHERE doc_id = ?", docId)
+            .forEach(step -> {
+                if (step.get("approver_user_id") != null) authorizedUsers.add(String.valueOf(step.get("approver_user_id")));
+                if (step.get("acted_by_user_id") != null) authorizedUsers.add(String.valueOf(step.get("acted_by_user_id")));
+            });
 
         AuthzDecision decision = policyEvaluator.evaluate(ctx, "APPROVAL_DOC", "DOWNLOAD", Map.of(
             "company_code", doc.get("company_code"),
-            "security_level", doc.get("security_level"),
-            "authorized_user_ids", List.of(ctx.userId(), String.valueOf(doc.get("drafter_user_id"))),
+            "security_level", String.valueOf(doc.get("security_level")),
+            "authorized_user_ids", authorizedUsers,
             "resource_id", String.valueOf(docId)
         ));
         if (!decision.allowed()) {
-            rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), "DOWNLOAD", "DENY");
+            // 거부 기록은 예외 롤백과 무관하게 남도록 별도 트랜잭션으로 저장
+            rlsAudit.recordAuditIndependently(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), "DOWNLOAD", "DENY");
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, decision.message());
         }
+
+        // 다운로드 허용 기록 (읽기 전용 트랜잭션이므로 별도 쓰기 트랜잭션으로 저장)
+        rlsAudit.recordAuditIndependently(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), "DOWNLOAD", "ALLOW");
 
         try (ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
             Document pdf = new Document();
@@ -261,7 +389,7 @@ public class LivePortalApiController {
     @Transactional
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "CREATE")
     public Map<String, Object> saveSignature(AuthContext ctx, @RequestBody Map<String, String> req) throws Exception {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
+        rlsAudit.applyRls(ctx);
         String dataUrl = req.getOrDefault("imageBase64", "");
         String checksum = HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(dataUrl.getBytes(StandardCharsets.UTF_8)));
         jdbc.update(
@@ -278,7 +406,7 @@ public class LivePortalApiController {
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "READ")
     public Map<String, Object> getSignature(AuthContext ctx) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
+        rlsAudit.applyRls(ctx);
         List<Map<String, Object>> rows = jdbc.queryForList(
             "SELECT image_base64, sha256_checksum, updated_at_utc FROM user_signatures WHERE user_id = ? AND company_code = ?",
             ctx.userId(), ctx.activeCompanyCode()
@@ -291,7 +419,7 @@ public class LivePortalApiController {
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "READ")
     public List<Map<String, Object>> listBoards(AuthContext ctx) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
+        rlsAudit.applyRls(ctx);
         return jdbc.queryForList(
             "SELECT board_id, company_code, board_code, board_name, description, allow_secret_comment, allow_attachment, track_read_receipt " +
             "FROM board_masters WHERE active_yn = TRUE AND company_code IN ('ALL', ?) ORDER BY board_id ASC",
@@ -303,8 +431,9 @@ public class LivePortalApiController {
     @Transactional
     @RequireGroupwareAuthz(resource = "BOARD_MASTER", action = "ADMIN_MANAGE")
     public Map<String, Object> createBoard(AuthContext ctx, @RequestBody Map<String, Object> req) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
-        String company = String.valueOf(req.getOrDefault("companyCode", ctx.activeCompanyCode()));
+        rlsAudit.applyRls(ctx);
+        String company = String.valueOf(req.getOrDefault("companyCode", ctx.activeCompanyCode())).trim().toUpperCase(Locale.ROOT);
+        authorizeResource(ctx, "BOARD_MASTER", "ADMIN_MANAGE", Map.of("company_code", company));
         String code = String.valueOf(req.get("boardCode")).toUpperCase();
         String name = String.valueOf(req.get("boardName"));
         String desc = String.valueOf(req.getOrDefault("description", company + " 법인 게시판"));
@@ -324,7 +453,7 @@ public class LivePortalApiController {
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "READ")
     public List<Map<String, Object>> listPosts(AuthContext ctx, @PathVariable Long boardId) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
+        rlsAudit.applyRls(ctx);
         List<Map<String, Object>> posts = jdbc.queryForList(
             "SELECT post_id, board_id, company_code, author_user_id, title, content_html, security_level, is_pinned, created_at_utc " +
             "FROM board_posts WHERE board_id = ? AND company_code IN ('ALL', ?) ORDER BY is_pinned DESC, post_id DESC",
@@ -346,16 +475,29 @@ public class LivePortalApiController {
     @Transactional
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "CREATE")
     public Map<String, Object> createPost(AuthContext ctx, @PathVariable Long boardId, @RequestBody Map<String, Object> req) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
-        String boardCompany = jdbc.queryForObject("SELECT company_code FROM board_masters WHERE board_id = ?", String.class, boardId);
-        String targetCompany = "ALL".equals(boardCompany) ? "ALL" : ctx.activeCompanyCode();
+        rlsAudit.applyRls(ctx);
+        List<String> boardCompanies = jdbc.queryForList(
+            "SELECT company_code FROM board_masters WHERE board_id = ? AND active_yn = TRUE AND company_code IN ('ALL', ?)",
+            String.class, boardId, ctx.activeCompanyCode()
+        );
+        if (boardCompanies.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "게시판을 찾을 수 없습니다.");
+        }
+        String targetCompany = boardCompanies.get(0);
+        // 전사 공통(ALL) 게시판 글쓰기는 SYSTEM_ADMIN만 (정책 엔진의 ALL 쓰기 규칙)
+        authorizeResource(ctx, "BOARD_POST", "CREATE", Map.of("company_code", targetCompany));
+        boolean canPin = ctx.hasAnyRole(List.of("SYSTEM_ADMIN", "HR_ADMIN"));
+        String postSecLevel = String.valueOf(req.getOrDefault("securityLevel", "INTERNAL")).toUpperCase(Locale.ROOT);
+        if (!SECURITY_LEVELS.contains(postSecLevel)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "허용되지 않은 보안등급입니다.");
+        }
 
         Long postId = jdbc.queryForObject(
             "INSERT INTO board_posts (board_id, company_code, dept_id, author_user_id, title, content_html, security_level, is_pinned) " +
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING post_id",
             Long.class, boardId, targetCompany, ctx.activeDeptId(), ctx.userId(),
             String.valueOf(req.get("title")), String.valueOf(req.getOrDefault("content", "")),
-            String.valueOf(req.getOrDefault("securityLevel", "INTERNAL")), Boolean.TRUE.equals(req.get("isPinned"))
+            postSecLevel, canPin && Boolean.TRUE.equals(req.get("isPinned"))
         );
         rlsAudit.recordAudit(ctx, "board-service", "BOARD_POST", String.valueOf(postId), "CREATE", "ALLOW");
         return Map.of("postId", postId);
@@ -365,12 +507,14 @@ public class LivePortalApiController {
     @Transactional
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "CREATE")
     public Map<String, Object> addComment(AuthContext ctx, @PathVariable Long postId, @RequestBody Map<String, Object> req) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
+        rlsAudit.applyRls(ctx);
         Long cid = jdbc.queryForObject(
             "INSERT INTO board_comments (post_id, company_code, author_user_id, content, is_secret) VALUES (?, ?, ?, ?, ?) RETURNING comment_id",
             Long.class, postId, ctx.activeCompanyCode(), ctx.userId(),
             String.valueOf(req.get("content")), Boolean.TRUE.equals(req.get("isSecret"))
         );
+        // 댓글 작성(비밀댓글 포함) 변경 이력을 같은 트랜잭션으로 감사 기록 — 댓글 저장과 원자적으로 커밋
+        rlsAudit.recordAudit(ctx, "board-service", "BOARD_COMMENT", String.valueOf(cid), "CREATE", "ALLOW");
         return Map.of("commentId", cid);
     }
 
@@ -378,7 +522,7 @@ public class LivePortalApiController {
     @Transactional
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "READ")
     public Map<String, Object> markRead(AuthContext ctx, @PathVariable Long postId) {
-        rlsAudit.applyRls(ctx.activeCompanyCode());
+        rlsAudit.applyRls(ctx);
         jdbc.update(
             "INSERT INTO board_read_receipts (post_id, user_id, company_code) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
             postId, ctx.userId(), ctx.activeCompanyCode()
@@ -401,8 +545,10 @@ public class LivePortalApiController {
     }
 
     @PostMapping("/mail/send")
+    @Transactional
     @RequireGroupwareAuthz(resource = "MAIL", action = "CREATE")
     public Map<String, Object> sendMail(AuthContext ctx, @RequestBody Map<String, String> req) {
+        rlsAudit.applyRls(ctx);
         SimpleMailMessage msg = new SimpleMailMessage();
         msg.setFrom(ctx.userId() + "@company.local");
         msg.setTo(req.get("to"));
@@ -415,8 +561,10 @@ public class LivePortalApiController {
 
     // 5. 중앙 감사 로그 조회 (관리자 전용)
     @GetMapping("/admin/audit-logs")
+    @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "APPROVAL_FORM", action = "ADMIN_MANAGE")
     public List<Map<String, Object>> listAuditLogs(AuthContext ctx) {
+        rlsAudit.applyRls(ctx); // RLS로 활성 법인 감사로그만 조회
         return jdbc.queryForList(
             "SELECT audit_id, occurred_utc, actor_user_id, company_code, source_ip, service_name, resource_type, resource_id, action_code, decision " +
             "FROM central_audit_logs ORDER BY audit_id DESC LIMIT 30"

@@ -42,7 +42,7 @@ public class SignatureController {
     @Transactional
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "CREATE")
     public UserSignatureEntity uploadSignature(AuthContext ctx, @RequestParam("file") MultipartFile file) throws Exception {
-        rlsHelper.applyTenantScope(em, ctx.activeCompanyCode());
+        rlsHelper.applyTenantScope(em, ctx);
 
         if (file.isEmpty() || file.getSize() > MAX_SIGNATURE_BYTES) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "서명 이미지는 512KB 이하의 PNG/JPEG만 허용됩니다.");
@@ -74,7 +74,7 @@ public class SignatureController {
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "READ")
     public UserSignatureEntity getMySignature(AuthContext ctx) {
-        rlsHelper.applyTenantScope(em, ctx.activeCompanyCode());
+        rlsHelper.applyTenantScope(em, ctx);
         return signatureRepo.findByUserIdAndCompanyCodeAndActiveYnTrue(ctx.userId(), ctx.activeCompanyCode())
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "등록된 전자서명이 없습니다."));
     }

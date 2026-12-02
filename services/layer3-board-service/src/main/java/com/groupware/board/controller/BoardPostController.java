@@ -27,7 +27,7 @@ public class BoardPostController {
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "READ")
     public List<BoardPostEntity> listPosts(AuthContext ctx, @PathVariable Long boardId) {
-        rlsHelper.applyTenantScope(em, ctx.activeCompanyCode());
+        rlsHelper.applyTenantScope(em, ctx);
         return postRepo.findByBoardIdAndCompanyCodeInOrderByIsPinnedDescCreatedAtUtcDesc(
             boardId, List.of("ALL", ctx.activeCompanyCode())
         );
@@ -37,7 +37,11 @@ public class BoardPostController {
     @Transactional
     @RequireGroupwareAuthz(resource = "BOARD_POST", action = "CREATE")
     public BoardPostEntity createPost(AuthContext ctx, @PathVariable Long boardId, @RequestBody BoardPostEntity req) {
-        rlsHelper.applyTenantScope(em, ctx.activeCompanyCode());
+        rlsHelper.applyTenantScope(em, ctx);
+        // 엔티티 직접 바인딩 시 기존 글 덮어쓰기(merge)·조회수/고정 조작 방지
+        req.setPostId(null);
+        req.setViewCount(0);
+        req.setPinned(false);
         req.setBoardId(boardId);
         req.setCompanyCode(ctx.activeCompanyCode());
         req.setDeptId(ctx.activeDeptId());

@@ -21,7 +21,7 @@ public record AuthContext(
     String traceId
 ) {
     public boolean canAccessCompany(String targetCompanyCode) {
-        if ("ALL".equalsIgnoreCase(targetCompanyCode)) return true;
+        // "ALL"(전사 공통) 리소스의 허용 여부는 행위(action)에 따라 PolicyEvaluator가 판정한다.
         return allowedCompanies != null && allowedCompanies.contains(targetCompanyCode);
     }
 

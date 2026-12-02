@@ -6,7 +6,10 @@ import com.groupware.authz.db.TenantRlsHelper;
 import com.groupware.authz.model.AuthContext;
 import com.groupware.authz.outbox.EventOutboxEntity;
 import com.groupware.authz.outbox.EventOutboxRepository;
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.EntityManager;
+import jakarta.persistence.LockModeType;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -14,6 +17,9 @@ import org.springframework.web.server.ResponseStatusException;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * [전자결재 핵심 트랜잭션 서비스]
@@ -30,22 +36,29 @@ public class ApprovalWorkflowService {
     private final ApprovalHistoryRepository historyRepo;
     private final ApprovalAgencyRepository agencyRepo;
     private final EventOutboxRepository outboxRepo;
+    private final ObjectMapper objectMapper;
+
+    private static final Set<String> DECISION_TYPES = Set.of("APPROVE", "REJECT", "DELEGATE", "ARBITRARY");
 
     public ApprovalWorkflowService(
         EntityManager em, TenantRlsHelper rlsHelper,
         ApprovalFormTemplateRepository formRepo, ApprovalDocumentRepository docRepo,
         ApprovalHistoryRepository historyRepo, ApprovalAgencyRepository agencyRepo,
-        EventOutboxRepository outboxRepo
+        EventOutboxRepository outboxRepo, ObjectMapper objectMapper
     ) {
         this.em = em; this.rlsHelper = rlsHelper;
         this.formRepo = formRepo; this.docRepo = docRepo;
         this.historyRepo = historyRepo; this.agencyRepo = agencyRepo;
         this.outboxRepo = outboxRepo;
+        this.objectMapper = objectMapper;
     }
 
     @Transactional
     public ApprovalFormTemplateEntity createFormTemplate(AuthContext ctx, ApprovalFormTemplateEntity template) {
-        rlsHelper.applyTenantScope(em, ctx.activeCompanyCode());
+        rlsHelper.applyTenantScope(em, ctx);
+        // 엔티티 직접 바인딩 시 기존 행 덮어쓰기(merge) 방지 + 법인은 활성 법인으로 고정
+        template.setFormId(null);
+        template.setCompanyCode(ctx.activeCompanyCode());
         template.setCreatedBy(ctx.userId());
         template.setCreatedAtUtc(Instant.now());
         return formRepo.save(template);
@@ -59,22 +72,47 @@ public class ApprovalWorkflowService {
 
     @Transactional
     public ApprovalDocumentEntity processDecision(AuthContext ctx, Long docId, String decisionType, String comment) {
-        rlsHelper.applyTenantScope(em, ctx.activeCompanyCode());
-        ApprovalDocumentEntity doc = docRepo.findById(docId)
-            .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "결재 문서를 찾을 수 없습니다."));
+        rlsHelper.applyTenantScope(em, ctx);
+        String action = decisionType == null ? "" : decisionType.trim().toUpperCase(Locale.ROOT);
+        if (!DECISION_TYPES.contains(action)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "허용되지 않은 결재 처리 유형입니다.");
+        }
+        ApprovalDocumentEntity doc = em.find(ApprovalDocumentEntity.class, docId, LockModeType.PESSIMISTIC_WRITE);
+        if (doc == null || !ctx.activeCompanyCode().equals(doc.getCompanyCode())) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "결재 문서를 찾을 수 없습니다.");
+        }
+        if (!"IN_PROGRESS".equals(doc.getStatus())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "이미 처리가 완료된 결재 문서입니다.");
+        }
 
         String prevStatus = doc.getStatus();
         ApprovalLineStepEntity currentStep = doc.getSteps().stream()
             .filter(s -> s.getStepOrder() == doc.getCurrentStepOrder())
             .findFirst()
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "현재 결재 단계가 유효하지 않습니다."));
+        if (!"PENDING".equals(currentStep.getDecisionStatus())) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "현재 결재 단계가 이미 처리되었습니다.");
+        }
 
         // 대결(DELEGATE) 요청 시 JoinWorkGW Agency 패턴에 따라 유효한 위임 기간인지 검증
-        if (!currentStep.getApproverUserId().equals(ctx.userId())) {
+        boolean isDesignated = currentStep.getApproverUserId().equals(ctx.userId());
+        if ("DELEGATE".equals(action) && isDesignated) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "대결 처리는 위임받은 대결자만 할 수 있습니다.");
+        }
+        if ("ARBITRARY".equals(action) && !isDesignated) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "전결은 지정 결재자 본인만 처리할 수 있습니다.");
+        }
+        if ("ARBITRARY".equals(action)) {
+            String workflowType = formRepo.findById(doc.getFormId()).map(ApprovalFormTemplateEntity::getWorkflowType).orElse("CRITICAL");
+            if ("CRITICAL".equals(workflowType)) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "이 양식은 전결 처리할 수 없습니다.");
+            }
+        }
+        if (!isDesignated) {
             Instant now = Instant.now();
             boolean validAgency = agencyRepo
                 .findFirstByCompanyCodeAndGranterUserIdAndAgencyUserIdAndActiveYnTrueAndValidFromUtcBeforeAndValidToUtcAfter(
-                    ctx.activeCompanyCode(), currentStep.getApproverUserId(), ctx.userId(), now, now
+                    doc.getCompanyCode(), currentStep.getApproverUserId(), ctx.userId(), now, now
                 ).isPresent();
             if (!validAgency) {
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "지정 결재자 또는 유효한 대결 위임자가 아닙니다.");
@@ -85,7 +123,7 @@ public class ApprovalWorkflowService {
         currentStep.setComment(comment);
         currentStep.setDecidedAtUtc(Instant.now());
 
-        switch (decisionType.toUpperCase()) {
+        switch (action) {
             case "REJECT" -> {
                 currentStep.setDecisionStatus("REJECTED");
                 doc.setStatus("REJECTED");
@@ -114,7 +152,7 @@ public class ApprovalWorkflowService {
             .docId(saved.getDocId())
             .companyCode(saved.getCompanyCode())
             .actorUserId(ctx.userId())
-            .actionType(decisionType.toUpperCase())
+            .actionType(action)
             .stepOrder(currentStep.getStepOrder())
             .fromStatus(prevStatus)
             .toStatus(saved.getStatus())
@@ -127,9 +165,17 @@ public class ApprovalWorkflowService {
             .aggregateType("APPROVAL_DOC")
             .aggregateId(String.valueOf(saved.getDocId()))
             .eventType("APPROVAL_DECISION_MAIL_NOTIFY")
-            .payloadJson("{"docNo":"" + saved.getDocNo() + "","status":"" + saved.getStatus() + ""}")
+            .payloadJson(toJson(Map.of("docNo", saved.getDocNo(), "status", saved.getStatus())))
             .build());
 
         return saved;
+    }
+
+    private String toJson(Map<String, Object> payload) {
+        try {
+            return objectMapper.writeValueAsString(payload);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Outbox payload 직렬화 실패", e);
+        }
     }
 }

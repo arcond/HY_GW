@@ -89,14 +89,27 @@ export interface MailItem {
   isRead: boolean;
 }
 
+/** 서버(/bff/v1/me)가 세션과 ERP 디렉터리로 계산한 로그인 사용자 정보 */
+export interface CurrentUser {
+  userId: string;
+  activeCompany: CompanyCode;
+  allowedCompanies: CompanyCode[];
+  deptId: string;
+  roles: string[];
+  employmentType: string;
+  internalNetwork: boolean;
+}
+
 interface GroupwareContextValue {
   backendConnected: boolean;
+  currentUser: CurrentUser | null;
   activeCompany: CompanyCode;
   setActiveCompany: (c: CompanyCode) => void;
+  allowedCompanies: CompanyCode[];
+  /** 화면 표시용 역할 요약. 실제 권한 판정은 서버가 한다. */
   activeRole: "SYSTEM_ADMIN" | "DEPT_HEAD" | "EMPLOYEE";
-  setActiveRole: (r: "SYSTEM_ADMIN" | "DEPT_HEAD" | "EMPLOYEE") => void;
   internalNetwork: boolean;
-  setInternalNetwork: (v: boolean) => void;
+  logout: () => Promise<void>;
   userId: string;
   userName: string;
   signatureDataUrl: string | null;
@@ -131,15 +144,29 @@ const COMPANY_TZ: Record<CompanyCode, string> = {
 
 const GroupwareContext = createContext<GroupwareContextValue | null>(null);
 
+const readCookie = (name: string): string | null => {
+  const match = document.cookie.split("; ").find((c) => c.startsWith(`${name}=`));
+  return match ? decodeURIComponent(match.substring(name.length + 1)) : null;
+};
+
 export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [backendConnected, setBackendConnected] = useState(false);
-  const [activeCompany, setActiveCompany] = useState<CompanyCode>("KR");
-  const [activeRole, setActiveRole] = useState<"SYSTEM_ADMIN" | "DEPT_HEAD" | "EMPLOYEE">("SYSTEM_ADMIN");
-  const [internalNetwork, setInternalNetwork] = useState<boolean>(true);
+  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null);
+  // 사용자가 고른 겸직 법인. 선택 전에는 서버가 주 법인을 사용한다. (허용 여부는 서버가 검증)
+  const [selectedCompany, setSelectedCompany] = useState<CompanyCode | null>(null);
   const [signatureDataUrl, setSignatureDataUrlState] = useState<string | null>(null);
 
-  const userId = "admin.kr";
-  const userName = "김관리자 (겸직 가능)";
+  const activeCompany: CompanyCode = selectedCompany ?? currentUser?.activeCompany ?? "KR";
+  const allowedCompanies: CompanyCode[] = currentUser?.allowedCompanies ?? [];
+  const roles = currentUser?.roles ?? [];
+  const activeRole: "SYSTEM_ADMIN" | "DEPT_HEAD" | "EMPLOYEE" =
+    roles.includes("SYSTEM_ADMIN") || roles.includes("HR_ADMIN") ? "SYSTEM_ADMIN"
+      : roles.includes("DEPT_HEAD") || roles.includes("ENTITY_HEAD") ? "DEPT_HEAD"
+      : "EMPLOYEE";
+  const internalNetwork = currentUser?.internalNetwork ?? false;
+  const userId = currentUser?.userId ?? "";
+  const userName = userId;
+  const setActiveCompany = (c: CompanyCode) => setSelectedCompany(c);
 
   const [forms, setForms] = useState<ApprovalFormTemplate[]>([]);
   const [documents, setDocuments] = useState<ApprovalDocument[]>([]);
@@ -147,34 +174,40 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [posts, setPosts] = useState<BoardPost[]>([]);
   const [mails, setMails] = useState<MailItem[]>([]);
 
-  const authHeaders = useCallback((): HeadersInit => ({
-    "Content-Type": "application/json",
-    "X-Auth-User-Id": userId,
-    "X-Auth-Erp-EmpNo": "ERP-2020001",
-    "X-Active-Company": activeCompany,
-    "X-Allowed-Companies": "KR,CN,VN,ID",
-    "X-Active-Dept-Id": `DEPT-${activeCompany}-IT`,
-    "X-User-Roles": activeRole === "SYSTEM_ADMIN" ? "EMPLOYEE,DEPT_HEAD,SYSTEM_ADMIN" : activeRole,
-    "X-Employment-Type": "REGULAR",
-    "X-Internal-Network": String(internalNetwork),
-  }), [activeCompany, activeRole, internalNetwork]);
+  // 신원·권한 헤더는 보내지 않는다. 인증은 HttpOnly 세션 쿠키, 쓰기 요청은 CSRF 토큰으로 보호된다.
+  const requestHeaders = useCallback((method: string): Record<string, string> => {
+    const headers: Record<string, string> = { "Content-Type": "application/json" };
+    if (selectedCompany) headers["X-Active-Company"] = selectedCompany;
+    if (method !== "GET" && method !== "HEAD") {
+      const csrf = readCookie("XSRF-TOKEN");
+      if (csrf) headers["X-XSRF-TOKEN"] = csrf;
+    }
+    return headers;
+  }, [selectedCompany]);
 
   const api = useCallback(async <T,>(path: string, init: RequestInit = {}): Promise<T> => {
+    const method = (init.method ?? "GET").toUpperCase();
     const res = await fetch(`/bff/v1${path}`, {
       ...init,
-      headers: { ...authHeaders(), ...(init.headers || {}) },
+      credentials: "same-origin",
+      headers: { ...requestHeaders(method), ...((init.headers as Record<string, string> | undefined) ?? {}) },
     });
+    if (res.status === 401) {
+      window.location.href = "/oauth2/authorization/keycloak";
+      throw new Error("로그인이 필요합니다.");
+    }
     if (!res.ok) {
       const msg = await res.text();
       throw new Error(msg || `HTTP ${res.status}`);
     }
     return res.json() as Promise<T>;
-  }, [authHeaders]);
+  }, [requestHeaders]);
 
   const refreshAll = useCallback(async () => {
     try {
       await api("/health");
       setBackendConnected(true);
+      setCurrentUser(await api<CurrentUser>("/me"));
 
       const [formRows, docRows, boardRows, mailRows, sigRow] = await Promise.all([
         api<Record<string, unknown>[]>("/approvals/forms"),
@@ -341,7 +374,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const downloadApprovalPdf = async (docId: number, docNo: string) => {
-    const res = await fetch(`/bff/v1/approvals/documents/${docId}/pdf`, { headers: authHeaders() });
+    const res = await fetch(`/bff/v1/approvals/documents/${docId}/pdf`, { credentials: "same-origin", headers: requestHeaders("GET") });
     if (!res.ok) {
       alert(`[서버 ABAC 차단 (${res.status})] 사외망 또는 권한 부족으로 PDF 다운로드가 거부되었습니다.`);
       return;
@@ -380,6 +413,14 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     await api(`/boards/posts/${postId}/read`, { method: "POST" });
   };
 
+  const logout = async () => {
+    try {
+      await fetch("/bff/v1/logout", { method: "POST", credentials: "same-origin", headers: requestHeaders("POST") });
+    } finally {
+      window.location.href = "/";
+    }
+  };
+
   const sendMail = async (to: string, subject: string, body: string) => {
     await api("/mail/send", { method: "POST", body: JSON.stringify({ to, subject, body }) });
     await refreshAll();
@@ -387,8 +428,8 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   return (
     <GroupwareContext.Provider value={{
-      backendConnected, activeCompany, setActiveCompany, activeRole, setActiveRole,
-      internalNetwork, setInternalNetwork, userId, userName,
+      backendConnected, currentUser, activeCompany, setActiveCompany, allowedCompanies, activeRole,
+      internalNetwork, logout, userId, userName,
       signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
       forms, addApprovalForm, documents, draftDocument, decideDocument, downloadApprovalPdf,
       boards, addBoard, posts, loadBoardPosts, addPost, addComment, markPostRead,
