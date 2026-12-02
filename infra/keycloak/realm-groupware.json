@@ -5,11 +5,26 @@
   "sslRequired": "external",
   "roles": {
     "realm": [
-      { "name": "EMPLOYEE", "description": "일반 임직원" },
-      { "name": "DEPT_HEAD", "description": "부서장/팀장 (직책 기반)" },
-      { "name": "ENTITY_HEAD", "description": "해외 법인장" },
-      { "name": "HR_ADMIN", "description": "인사/조직 관리자" },
-      { "name": "SYSTEM_ADMIN", "description": "시스템 관리자 (결재양식·게시판 동적 추가)" }
+      {
+        "name": "EMPLOYEE",
+        "description": "일반 임직원"
+      },
+      {
+        "name": "DEPT_HEAD",
+        "description": "부서장/팀장 (직책 기반)"
+      },
+      {
+        "name": "ENTITY_HEAD",
+        "description": "해외 법인장"
+      },
+      {
+        "name": "HR_ADMIN",
+        "description": "인사/조직 관리자"
+      },
+      {
+        "name": "SYSTEM_ADMIN",
+        "description": "시스템 관리자 (결재양식·게시판 동적 추가)"
+      }
     ]
   },
   "clients": [
@@ -18,11 +33,35 @@
       "enabled": true,
       "protocol": "openid-connect",
       "publicClient": false,
-      "secret": "change-me-in-production-bff-secret",
+      "secret": "${KEYCLOAK_CLIENT_SECRET}",
       "standardFlowEnabled": true,
       "directAccessGrantsEnabled": false,
-      "redirectUris": ["http://localhost:8081/login/oauth2/code/keycloak"],
-      "webOrigins": ["http://localhost:5173"]
+      "redirectUris": [
+        "http://localhost:5173/login/oauth2/code/keycloak"
+      ],
+      "webOrigins": [
+        "http://localhost:5173"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:5173/*"
+      },
+      "protocolMappers": [
+        {
+          "name": "realm-roles-flat",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-usermodel-realm-role-mapper",
+          "config": {
+            "claim.name": "roles",
+            "multivalued": "true",
+            "jsonType.label": "String",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true",
+            "introspection.token.claim": "true"
+          }
+        }
+      ]
     },
     {
       "clientId": "urn:federation:MicrosoftOnline",
@@ -30,7 +69,85 @@
       "enabled": true,
       "protocol": "saml",
       "frontchannelLogout": true,
-      "redirectUris": ["https://login.microsoftonline.com/login.srf"]
+      "redirectUris": [
+        "https://login.microsoftonline.com/login.srf"
+      ]
     }
-  ]
+  ],
+  "users": [
+    {
+      "username": "admin.kr",
+      "enabled": true,
+      "email": "admin.kr@company.local",
+      "emailVerified": true,
+      "firstName": "관리자",
+      "lastName": "김",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${GW_DEMO_USER_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "EMPLOYEE",
+        "SYSTEM_ADMIN"
+      ]
+    },
+    {
+      "username": "ceo.kr",
+      "enabled": true,
+      "email": "ceo.kr@company.local",
+      "emailVerified": true,
+      "firstName": "대표",
+      "lastName": "이",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${GW_DEMO_USER_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "EMPLOYEE"
+      ]
+    },
+    {
+      "username": "staff.kr",
+      "enabled": true,
+      "email": "staff.kr@company.local",
+      "emailVerified": true,
+      "firstName": "사원",
+      "lastName": "박",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${GW_DEMO_USER_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "EMPLOYEE"
+      ]
+    },
+    {
+      "username": "staff.vn",
+      "enabled": true,
+      "email": "staff.vn@company.local",
+      "emailVerified": true,
+      "firstName": "Staff",
+      "lastName": "Nguyen",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${GW_DEMO_USER_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "EMPLOYEE"
+      ]
+    }
+  ],
+  "bruteForceProtected": true
 }

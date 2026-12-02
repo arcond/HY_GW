@@ -21,6 +21,9 @@ public class MailController {
     @PostMapping("/send")
     @RequireGroupwareAuthz(resource = "MAIL", action = "CREATE")
     public void send(AuthContext ctx, @RequestBody MailProviderAdapter.SendMailCommand cmd) {
-        adapter.sendMail(cmd);
+        // 발신자는 클라이언트 값이 아니라 인증된 사용자 계정으로 고정 (타인 명의 발송 차단)
+        adapter.sendMail(new MailProviderAdapter.SendMailCommand(
+            ctx.userId() + "@company.local", cmd.toAddresses(), cmd.subject(), cmd.htmlBody()
+        ));
     }
 }

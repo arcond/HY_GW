@@ -8,12 +8,18 @@ import { BoardPage } from "./pages/BoardPage";
 import { MailPage } from "./pages/MailPage";
 import { AdminPage } from "./pages/AdminPage";
 
+const COMPANY_LABELS: Record<string, string> = {
+  KR: "한국 본사 (KR)",
+  VN: "베트남 법인 (VN)",
+  CN: "중국 법인 (CN)",
+  ID: "인도네시아 법인 (ID)",
+};
+
 const PortalApp: React.FC = () => {
   const {
     backendConnected,
-    activeCompany, setActiveCompany,
-    activeRole, setActiveRole,
-    internalNetwork, setInternalNetwork,
+    activeCompany, setActiveCompany, allowedCompanies,
+    activeRole, internalNetwork, userId, logout,
     documents, mails,
   } = useGroupware();
 
@@ -80,32 +86,27 @@ const PortalApp: React.FC = () => {
           <div className="topbar-controls">
             <div className="control-chip">
               <span>겸직 법인:</span>
-              <select value={activeCompany} onChange={(e) => setActiveCompany(e.target.value as CompanyCode)}>
-                <option value="KR">한국 본사 (KR)</option>
-                <option value="VN">베트남 법인 (VN)</option>
-                <option value="CN">중국 법인 (CN)</option>
-                <option value="ID">인도네시아 법인 (ID)</option>
+              {/* 서버가 확인한 겸직 법인만 선택 가능 (서버에서도 다시 검증) */}
+              <select value={activeCompany} onChange={(e) => {
+                setActiveCompany(e.target.value as CompanyCode);
+                if (activeTab === "admin") setActiveTab("dashboard");
+              }}>
+                {(allowedCompanies.length > 0 ? allowedCompanies : [activeCompany]).map((c) => (
+                  <option key={c} value={c}>{COMPANY_LABELS[c] ?? c}</option>
+                ))}
               </select>
             </div>
             <div className="control-chip">
-              <span>역할 테스트:</span>
-              <select value={activeRole} onChange={(e) => {
-                const role = e.target.value as "SYSTEM_ADMIN" | "DEPT_HEAD" | "EMPLOYEE";
-                setActiveRole(role);
-                if (role !== "SYSTEM_ADMIN" && activeTab === "admin") setActiveTab("dashboard");
-              }}>
-                <option value="SYSTEM_ADMIN">시스템 관리자 (SYSTEM_ADMIN)</option>
-                <option value="DEPT_HEAD">부서장 (DEPT_HEAD)</option>
-                <option value="EMPLOYEE">일반 임직원 (EMPLOYEE)</option>
-              </select>
+              <span>{userId || "로그인 확인 중"}</span>
+              <span className="badge badge-blue">{activeRole}</span>
             </div>
             <div className="control-chip">
               <span>접속망:</span>
-              <select value={internalNetwork ? "IN" : "OUT"} onChange={(e) => setInternalNetwork(e.target.value === "IN")}>
-                <option value="IN">사내망 / VPN</option>
-                <option value="OUT">사외망 (ABAC 차단 테스트)</option>
-              </select>
+              <span className={`badge ${internalNetwork ? "badge-green" : "badge-red"}`}>
+                {internalNetwork ? "사내망 / VPN" : "사외망"}
+              </span>
             </div>
+            <button className="btn" onClick={() => { void logout(); }}>로그아웃</button>
           </div>
         </header>
 

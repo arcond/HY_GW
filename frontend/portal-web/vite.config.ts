@@ -6,8 +6,11 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      // 모든 프론트엔드 API 요청은 1계층 Gateway -> 2계층 BFF로만 전달
-      "/bff": { target: "http://localhost:8080", changeOrigin: true }
+      // 모든 프론트엔드 API 요청은 BFF로만 전달. Host를 유지해야 OIDC redirect_uri 검증이 일치한다.
+      "/bff": { target: "http://localhost:8080", changeOrigin: false },
+      // Keycloak OIDC 로그인 시작/콜백도 같은 오리진(5173)으로 프록시해 세션 쿠키를 공유한다.
+      "/oauth2": { target: "http://localhost:8080", changeOrigin: false },
+      "/login/oauth2": { target: "http://localhost:8080", changeOrigin: false }
     }
   }
 });

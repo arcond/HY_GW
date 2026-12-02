@@ -62,7 +62,7 @@ public class BoardFileController {
         @RequestParam("file") MultipartFile file,
         @RequestParam(defaultValue = "INTERNAL") String securityLevel
     ) throws Exception {
-        rlsHelper.applyTenantScope(em, ctx.activeCompanyCode());
+        rlsHelper.applyTenantScope(em, ctx);
         String safeKey = validator.validateAndGenerateSafeKey(file, ctx.activeCompanyCode());
 
         Path targetPath = Path.of(storageRoot).resolve(safeKey).normalize();
@@ -91,7 +91,7 @@ public class BoardFileController {
         @PathVariable Long postId,
         @PathVariable Long fileId
     ) throws Exception {
-        rlsHelper.applyTenantScope(em, ctx.activeCompanyCode());
+        rlsHelper.applyTenantScope(em, ctx);
         BoardAttachmentEntity meta = attachmentRepo.findById(fileId)
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "첨부파일을 찾을 수 없습니다."));
 

@@ -2,7 +2,16 @@ server: { port: 8084 }
 spring:
   application: { name: layer3-mail-service }
   mail: { host: localhost, port: 1025 }
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: "${KEYCLOAK_ISSUER_URI:http://localhost:8088/realms/global-groupware}"
 groupware:
+  security:
+    mode: resource-server
+    trusted-proxies: "${GROUPWARE_TRUSTED_PROXIES:}"     # Gateway/Edge 프록시 대역
+    internal-networks: "${GROUPWARE_INTERNAL_NETWORKS:}" # 사내망/VPN 대역
   mail:
     provider: mailpit # 운영 전환 시 'm365'
     m365:

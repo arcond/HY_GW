@@ -4,7 +4,7 @@ import { SecurityLevel, useGroupware } from "../context/GroupwareContext";
 /** [전자결재 모듈] — 결재함 · 기안 작성 · 승인/반려/대결/전결 · 전자서명 캔버스 · ABAC PDF 출력 */
 export const ApprovalPage: React.FC = () => {
   const {
-    activeCompany, activeRole, internalNetwork, userName,
+    activeCompany, internalNetwork, userName, userId,
     forms, documents, draftDocument, decideDocument, downloadApprovalPdf,
     signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
   } = useGroupware();
@@ -186,7 +186,8 @@ export const ApprovalPage: React.FC = () => {
                   {selectedDoc.content}
                 </div>
 
-                {selectedDoc.status === "IN_PROGRESS" && activeRole !== "EMPLOYEE" && (
+                {/* 지정 결재자·대결자 여부와 전결 가능 여부는 서버가 판정한다 (권한 없으면 403) */}
+                {selectedDoc.status === "IN_PROGRESS" && userId !== "" && (
                   <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: 14, marginTop: 14 }}>
                     <div className="field">
                       <label>결재 의견</label>

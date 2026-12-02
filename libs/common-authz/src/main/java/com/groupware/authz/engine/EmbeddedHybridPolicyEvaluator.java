@@ -7,6 +7,7 @@ import org.springframework.stereotype.Component;
 import java.util.Collection;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 /**
  * [4단계 하이브리드 권한 판정 엔진]
@@ -15,15 +16,26 @@ import java.util.Map;
 @Component
 public class EmbeddedHybridPolicyEvaluator implements PolicyEvaluator {
 
+    private static final Set<String> READ_ONLY_ACTIONS = Set.of("READ", "DOWNLOAD");
+
     @Override
     public AuthzDecision evaluate(AuthContext ctx, String resourceType, String action, Map<String, Object> resourceAttrs) {
         if (ctx == null || ctx.userId() == null) {
             return AuthzDecision.deny("UNAUTHENTICATED", "인증 컨텍스트가 존재하지 않습니다.");
         }
 
+        if (resourceAttrs == null) resourceAttrs = Map.of();
+
         // 1~2단계: 법인 격리 및 겸직 허용 법인 검증
+        // - 리소스 법인은 반드시 "현재 활성 법인"이어야 한다 (겸직자라도 법인 전환 후에만 접근).
+        // - "ALL"(전사 공통) 리소스는 조회/다운로드만 허용하고, 변경은 SYSTEM_ADMIN만 가능하다.
         String targetCompany = String.valueOf(resourceAttrs.getOrDefault("company_code", ctx.activeCompanyCode()));
-        if (!ctx.canAccessCompany(targetCompany)) {
+        if ("ALL".equals(targetCompany)) {
+            boolean readOnly = READ_ONLY_ACTIONS.contains(action);
+            if (!readOnly && !ctx.hasAnyRole(List.of("SYSTEM_ADMIN"))) {
+                return AuthzDecision.deny("TENANT_GLOBAL_WRITE_DENY", "전사 공통(ALL) 데이터 변경은 시스템 관리자만 가능합니다.");
+            }
+        } else if (!targetCompany.equals(ctx.activeCompanyCode()) || !ctx.canAccessCompany(targetCompany)) {
             return AuthzDecision.deny("TENANT_ISOLATION_DENY", "타 법인(" + targetCompany + ") 데이터 접근이 차단되었습니다.");
         }
 
@@ -35,10 +47,12 @@ public class EmbeddedHybridPolicyEvaluator implements PolicyEvaluator {
             return AuthzDecision.allow("RBAC_ADMIN_OK");
         }
 
-        if ("APPROVAL_DOC".equals(resourceType) && "APPROVE".equals(action)) {
-            boolean isDesignated = isInCollection(ctx.userId(), resourceAttrs.get("approver_ids"));
-            if (!isDesignated && !ctx.hasAnyRole(List.of("DEPT_HEAD", "ENTITY_HEAD"))) {
-                return AuthzDecision.deny("RBAC_APPROVER_REQUIRED", "결재 승인 직책 또는 지정 결재자가 아닙니다.");
+        // 결재 승인: 직책(DEPT_HEAD 등)만으로는 승인할 수 없다. 리소스 단위 판정 시 반드시
+        // 현재 단계 결재자(또는 유효한 대결자) 목록(approver_ids)에 포함되어야 한다.
+        // (사전 검사 단계에는 approver_ids가 없으며, 서비스가 문서를 조회한 뒤 다시 판정한다.)
+        if ("APPROVAL_DOC".equals(resourceType) && "APPROVE".equals(action) && resourceAttrs.containsKey("approver_ids")) {
+            if (!isInCollection(ctx.userId(), resourceAttrs.get("approver_ids"))) {
+                return AuthzDecision.deny("RBAC_APPROVER_REQUIRED", "현재 단계의 지정 결재자 또는 유효한 대결자가 아닙니다.");
             }
         }
 

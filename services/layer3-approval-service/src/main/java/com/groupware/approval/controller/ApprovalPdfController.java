@@ -46,18 +46,21 @@ public class ApprovalPdfController {
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "DOWNLOAD")
     public ResponseEntity<byte[]> exportPdf(AuthContext ctx, @PathVariable Long docId) {
-        rlsHelper.applyTenantScope(em, ctx.activeCompanyCode());
+        rlsHelper.applyTenantScope(em, ctx);
         ApprovalDocumentEntity doc = docRepo.findById(docId)
             .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "결재 문서를 찾을 수 없습니다."));
 
         // 문서의 실제 보안등급 및 결재선 인가자 목록으로 ABAC 재검증
         Set<String> authorizedUsers = new HashSet<>();
         authorizedUsers.add(doc.getDrafterUserId());
-        doc.getSteps().forEach(s -> authorizedUsers.add(s.getApproverUserId()));
+        doc.getSteps().forEach(s -> {
+            authorizedUsers.add(s.getApproverUserId());
+            if (s.getActedByUserId() != null) authorizedUsers.add(s.getActedByUserId());
+        });
 
         AuthzDecision decision = policyEvaluator.evaluate(ctx, "APPROVAL_DOC", "DOWNLOAD", Map.of(
             "company_code", doc.getCompanyCode(),
-            "security_level", doc.getSecurityLevel(),
+            "security_level", String.valueOf(doc.getSecurityLevel()),
             "authorized_user_ids", authorizedUsers,
             "resource_id", String.valueOf(doc.getDocId())
         ));

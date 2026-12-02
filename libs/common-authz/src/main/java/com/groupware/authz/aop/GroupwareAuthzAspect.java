@@ -39,12 +39,14 @@ public class GroupwareAuthzAspect {
     @Around("@annotation(authz)")
     public Object verifyAndAudit(ProceedingJoinPoint joinPoint, RequireGroupwareAuthz authz) throws Throwable {
         AuthContext ctx = null;
-        Map<String, Object> attrs = new HashMap<>();
         for (Object arg : joinPoint.getArgs()) {
             if (arg instanceof AuthContext c) ctx = c;
-            if (arg instanceof Map<?, ?> m) m.forEach((k, v) -> attrs.put(String.valueOf(k), v));
         }
-        if (ctx != null) attrs.putIfAbsent("company_code", ctx.activeCompanyCode());
+        // 요청 본문(Map 등) 값은 권한 판정 속성에 절대 섞지 않는다.
+        // 여기서는 "활성 법인 + 행위" 수준의 사전 검사만 하고, 리소스 단위 ABAC(보안등급/결재선/열람자)는
+        // 각 서비스가 DB에서 리소스를 조회한 뒤 PolicyEvaluator로 다시 판정한다.
+        Map<String, Object> attrs = new HashMap<>();
+        if (ctx != null) attrs.put("company_code", ctx.activeCompanyCode());
 
         AuthzDecision decision = policyEvaluator.evaluate(ctx, authz.resource(), authz.action(), attrs);
         emitAudit(ctx, authz, decision, attrs);
