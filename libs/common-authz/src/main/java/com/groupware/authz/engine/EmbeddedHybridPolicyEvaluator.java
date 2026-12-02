@@ -47,6 +47,12 @@ public class EmbeddedHybridPolicyEvaluator implements PolicyEvaluator {
             return AuthzDecision.allow("RBAC_ADMIN_OK");
         }
 
+        // 사전 검사(AOP)는 여기까지만 판정한다. 리소스 보안등급을 모르는 상태에서 INTERNAL로 가정하면
+        // 사외망의 PUBLIC 문서 다운로드까지 막히므로, 리소스 단위 ABAC는 서비스의 재판정에 맡긴다.
+        if (Boolean.TRUE.equals(resourceAttrs.get(PRECHECK_ATTR))) {
+            return AuthzDecision.allow("PRECHECK_TENANT_RBAC_PASS");
+        }
+
         // 결재 승인: 직책(DEPT_HEAD 등)만으로는 승인할 수 없다. 리소스 단위 판정 시 반드시
         // 현재 단계 결재자(또는 유효한 대결자) 목록(approver_ids)에 포함되어야 한다.
         // (사전 검사 단계에는 approver_ids가 없으며, 서비스가 문서를 조회한 뒤 다시 판정한다.)

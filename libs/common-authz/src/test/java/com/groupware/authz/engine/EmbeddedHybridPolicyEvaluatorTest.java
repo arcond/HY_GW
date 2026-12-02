@@ -80,6 +80,18 @@ class EmbeddedHybridPolicyEvaluatorTest {
     }
 
     @Test
+    void 사전검사는_법인격리와_RBAC만_판정하고_리소스_ABAC는_건너뛴다() {
+        AuthContext external = ctx("u", "KR", Set.of("EMPLOYEE"), false);
+        Map<String, Object> pre = Map.of("company_code", "KR", PolicyEvaluator.PRECHECK_ATTR, true);
+        // 보안등급을 모르는 사전 검사에서 사외망 다운로드를 일괄 차단하지 않는다 (서비스가 실제 등급으로 재판정)
+        assertThat(evaluator.evaluate(external, "APPROVAL_DOC", "DOWNLOAD", pre).allowed()).isTrue();
+        // 사전 검사여도 법인 격리·관리자 RBAC는 그대로 적용된다
+        assertThat(evaluator.evaluate(external, "BOARD_MASTER", "ADMIN_MANAGE", pre).reasonCode()).isEqualTo("RBAC_ADMIN_REQUIRED");
+        assertThat(evaluator.evaluate(external, "APPROVAL_DOC", "READ",
+            Map.of("company_code", "VN", PolicyEvaluator.PRECHECK_ATTR, true)).reasonCode()).isEqualTo("TENANT_ISOLATION_DENY");
+    }
+
+    @Test
     void 사외망에서는_내부문서_다운로드가_차단된다() {
         Map<String, Object> attrs = Map.of("company_code", "KR", "security_level", "INTERNAL");
         assertThat(evaluator.evaluate(ctx("u", "KR", Set.of("EMPLOYEE"), false), "APPROVAL_DOC", "DOWNLOAD", attrs).reasonCode())

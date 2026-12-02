@@ -205,21 +205,42 @@ class SecurityRegressionIT {
     }
 
     @Test @Order(13)
-    void 사외망_PDF_다운로드는_거부되고_허용된_다운로드는_감사로그에_남는다() throws Exception {
+    void PDF_다운로드_허용과_거부가_모두_감사로그에_남는다() throws Exception {
         long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
         long docId = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "pdf")).with(staffKr()), 200)
             .get("docId").asLong();
-        // 사외망: 공통 권한 검사(AOP)에서 차단
+        // 사외망 + INTERNAL 문서: 서비스가 실제 보안등급으로 재판정해 거부 → DENY 기록
         mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(staffKr())).andExpect(status().isForbidden());
-        // 사내망 + 기안자: 허용, central_audit_logs에 ALLOW 기록
+        // 사내망 + 기안자: 허용 → ALLOW 기록
         mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(internal(staffKr()))).andExpect(status().isOk());
 
+        assertThat(auditDecisions("resource_type = 'APPROVAL_DOC' AND resource_id = '" + docId + "' AND action_code = 'DOWNLOAD'"))
+            .containsExactly("DENY", "ALLOW");
+    }
+
+    @Test @Order(14)
+    void 사외망에서도_PUBLIC_문서는_다운로드된다() throws Exception {
+        // 이전에는 AOP 사전 검사가 보안등급을 INTERNAL로 가정해 PUBLIC 문서까지 막았다
+        // 공개 등급 양식(KR)을 관리자가 추가한 뒤 PUBLIC 문서로 기안
+        long publicForm = json(postJson("/admin/approval-forms", Map.of("formCode", "KR_PUBLIC_NOTICE", "formName", "공개 안내",
+            "minSecurityLevel", "PUBLIC")).with(adminKr()), 200).get("formId").asLong();
+        JsonNode created = json(postJson("/approvals/documents",
+            Map.of("formId", publicForm, "title", "public", "securityLevel", "PUBLIC")).with(staffKr()), 200);
+        mvc.perform(get("/bff/v1/approvals/documents/" + created.get("docId").asLong() + "/pdf").with(staffKr()))
+            .andExpect(status().isOk());
+    }
+
+    @Test @Order(15)
+    void 사전검사_거부도_central_audit_logs에_사유와_함께_남는다() throws Exception {
+        mvc.perform(get("/bff/v1/admin/audit-logs").with(user("staff.vn", "EMPLOYEE"))).andExpect(status().isForbidden());
         try (Connection c = ownerConnection(); Statement st = c.createStatement();
-             ResultSet rs = st.executeQuery("SELECT decision, actor_user_id FROM central_audit_logs WHERE resource_type = 'APPROVAL_DOC' " +
-                 "AND resource_id = '" + docId + "' AND action_code = 'DOWNLOAD'")) {
+             ResultSet rs = st.executeQuery("SELECT company_code, resource_type, action_code, detail_json->>'reason' FROM central_audit_logs " +
+                 "WHERE actor_user_id = 'staff.vn' AND decision = 'DENY' ORDER BY audit_id DESC LIMIT 1")) {
             assertThat(rs.next()).isTrue();
-            assertThat(rs.getString(1)).isEqualTo("ALLOW");
-            assertThat(rs.getString(2)).isEqualTo("staff.kr");
+            assertThat(rs.getString(1)).isEqualTo("VN"); // 거부자의 활성 법인 범위로 기록 (법인 관리자만 조회)
+            assertThat(rs.getString(2)).isEqualTo("APPROVAL_FORM");
+            assertThat(rs.getString(3)).isEqualTo("ADMIN_MANAGE");
+            assertThat(rs.getString(4)).isEqualTo("RBAC_ADMIN_REQUIRED");
         }
     }
 
@@ -306,6 +327,16 @@ class SecurityRegressionIT {
     /** 검증용 소유자 계정 (감사로그 확인 전용, 앱은 사용하지 않음) */
     private static Connection ownerConnection() throws SQLException {
         return DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    /** 조건에 맞는 감사로그 결정값을 기록 순서대로 반환 (검증용 소유자 계정으로 조회) */
+    private static List<String> auditDecisions(String where) throws SQLException {
+        List<String> out = new java.util.ArrayList<>();
+        try (Connection c = ownerConnection(); Statement st = c.createStatement();
+             ResultSet rs = st.executeQuery("SELECT decision FROM central_audit_logs WHERE " + where + " ORDER BY audit_id")) {
+            while (rs.next()) out.add(rs.getString(1));
+        }
+        return out;
     }
 
     private static long formId(JsonNode forms, String code) {

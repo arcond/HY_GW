@@ -55,7 +55,9 @@ gradle test   # Docker 필요 (Testcontainers)
 - 앱은 슈퍼유저가 아닌 `gw_app`(NOSUPERUSER, NOBYPASSRLS)으로만 접속한다.
 
 ### 2. 권한 & 감사
-- 모든 API는 `AuthContext ctx` + `@RequireGroupwareAuthz(resource=..., action=...)` 를 붙인다. AOP는 활성 법인 + 행위 수준 사전 검사만 한다.
+- 모든 API는 `AuthContext ctx` + `@RequireGroupwareAuthz(resource=..., action=...)` 를 붙인다. AOP는 활성 법인 격리 + 관리자 RBAC 사전 검사만 하고,
+  보안등급·사내망·열람자 같은 리소스 ABAC는 판정하지 않는다 (리소스를 아직 모르므로).
+- 사전 검사 거부는 `AuthzDenialRecorder` 구현체(`CentralAuditDenialRecorder`)가 `central_audit_logs` 에 사유 코드(`detail_json.reason`)와 함께 기록한다.
 - 리소스 단위 판정(보안등급, 결재자, 열람자, 대상 법인)은 **DB에서 조회한 값**으로 `PolicyEvaluator`를 다시 호출한다. 요청 본문 값은 판정 속성에 넣지 않는다.
 - 신원·역할·사내망은 서버가 계산한다: 사용자 = OIDC `preferred_username`, 법인·부서·직책 = ERP 배정(`user_dept_assignments`),
   사내망 = `GROUPWARE_INTERNAL_NETWORKS` CIDR, 프록시 헤더는 `GROUPWARE_TRUSTED_PROXIES` 에서 온 경우만 신뢰. `X-Active-Company` 는 겸직 법인 선택에만 쓴다.
@@ -71,7 +73,6 @@ gradle test   # Docker 필요 (Testcontainers)
 - 신규·수정 코드에는 동작과 보안 의도를 설명하는 한글 주석을 단다.
 
 ## 알려진 제약
-- `@RequireGroupwareAuthz` 사전 검사 거부는 `CENTRAL_AUDIT_LOG` 로거에만 남고 `central_audit_logs` 테이블에는 기록되지 않는다.
-  또한 사전 검사가 보안등급을 INTERNAL로 가정해, 사외망에서는 PUBLIC 문서 다운로드도 차단된다(안전 측 실패).
+- `layer3-*` 분리 서비스에는 `AuthzDenialRecorder` 구현체가 없어 사전 검사 거부가 `CENTRAL_AUDIT_LOG` 로거에만 남는다.
 - `services/layer3-hr-erp-sync` 는 메인 클래스가 없어 `bootJar` 가 실패한다(컴파일·테스트는 가능).
 - `services/layer1~3-*` 분리 서비스와 `local-e2e-runtime` 이 같은 기능을 중복 구현하고 있다. 어느 쪽을 기준으로 할지 결정이 필요하다.
