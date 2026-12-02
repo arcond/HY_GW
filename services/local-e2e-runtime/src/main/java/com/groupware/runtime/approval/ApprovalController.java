@@ -173,11 +173,12 @@ public class ApprovalController {
         );
 
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), "CREATE", "ALLOW");
-        // 대외비 문서는 메일 본문에 내용을 싣지 않는다 (메일은 사내망/정규직 조건 밖으로 전달될 수 있음)
+        // 대외비 문서는 메일 제목·본문에 내용을 싣지 않는다 (메일은 사내망/정규직 조건 밖으로 전달될 수 있음)
         String mailBody = "신규 결재 문서가 상신되었습니다.\n보안등급: " + secLevel
             + ("CONFIDENTIAL".equals(secLevel) ? "\n내용: [대외비] 그룹웨어에서 확인하세요." : "\n내용: " + content);
         // 결재 요청 알림은 계산된 1단계 결재자에게만 발송
-        mailer.sendSilently(NotificationMailer.addressOf(line.get(0).approverUserId()), "[결재 요청] " + docNo + " " + title, mailBody);
+        mailer.sendSilently(NotificationMailer.addressOf(line.get(0).approverUserId()),
+            "[결재 요청] " + docNo + " " + mailTitle(title, secLevel), mailBody);
         return Map.of("docId", docId, "docNo", docNo, "status", "IN_PROGRESS");
     }
 
@@ -195,7 +196,7 @@ public class ApprovalController {
 
         // 1) 활성 법인 문서만, 동시 처리 방지를 위해 행 잠금
         List<Map<String, Object>> docs = jdbc.queryForList(
-            "SELECT d.doc_no, d.company_code, d.status, d.current_step_order, d.security_level, f.workflow_type " +
+            "SELECT d.doc_no, d.title, d.drafter_user_id, d.company_code, d.status, d.current_step_order, d.security_level, f.workflow_type " +
             "FROM approval_documents d JOIN approval_form_templates f ON f.form_id = d.form_id " +
             "WHERE d.doc_id = ? AND d.company_code = ? FOR UPDATE OF d",
             docId, ctx.activeCompanyCode()
@@ -277,9 +278,47 @@ public class ApprovalController {
         );
 
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), action, "ALLOW");
-        String mailBody = "결재 처리 결과: " + stepStatus + "\n의견: " + comment;
-        mailer.sendSilently(NotificationMailer.addressOf("admin.kr"), "[결재 " + nextStatus + "] " + doc.get("doc_no"), mailBody);
+        notifyDecision(doc, docId, nextStatus, nextOrder, stepStatus, comment, ctx.userId());
         return Map.of("docId", docId, "status", nextStatus, "stepStatus", stepStatus);
+    }
+
+    /**
+     * 결재 처리 알림. 수신자는 DB의 결재선·기안자로만 정한다 (요청 값·고정 주소 사용 금지).
+     * - 최종 승인/반려: 기안자에게 결과 알림
+     * - 다음 단계로 진행: 다음 단계 결재자에게 결재 요청 알림
+     * - 대외비 문서는 제목·의견을 메일에 싣지 않는다.
+     * - 처리자 본인에게는 보내지 않는다.
+     */
+    private void notifyDecision(Map<String, Object> doc, Long docId, String nextStatus, int nextOrder,
+                                String stepStatus, String comment, String actorUserId) {
+        String docNo = String.valueOf(doc.get("doc_no"));
+        String securityLevel = String.valueOf(doc.get("security_level"));
+        String title = mailTitle(String.valueOf(doc.get("title")), securityLevel);
+        String commentLine = "CONFIDENTIAL".equals(securityLevel)
+            ? "\n의견: [대외비] 그룹웨어에서 확인하세요." : "\n의견: " + comment;
+
+        if ("APPROVED".equals(nextStatus) || "REJECTED".equals(nextStatus)) {
+            String drafter = String.valueOf(doc.get("drafter_user_id"));
+            String result = "APPROVED".equals(nextStatus) ? "완료" : "반려";
+            if (!drafter.equals(actorUserId)) {
+                mailer.sendSilently(NotificationMailer.addressOf(drafter), "[결재 " + result + "] " + docNo + " " + title,
+                    "기안하신 문서의 결재가 " + result + "되었습니다.\n처리: " + stepStatus + " (" + actorUserId + ")" + commentLine);
+            }
+            return;
+        }
+        List<String> next = jdbc.queryForList(
+            "SELECT approver_user_id FROM approval_line_steps WHERE doc_id = ? AND step_order = ? AND decision_status = 'PENDING'",
+            String.class, docId, nextOrder
+        );
+        if (!next.isEmpty() && !next.get(0).equals(actorUserId)) {
+            mailer.sendSilently(NotificationMailer.addressOf(next.get(0)), "[결재 요청] " + docNo + " " + title,
+                "결재 차례가 되었습니다.\n이전 단계: " + stepStatus + " (" + actorUserId + ")\n보안등급: " + securityLevel + commentLine);
+        }
+    }
+
+    /** 대외비 문서는 메일 제목에 문서 제목을 노출하지 않는다 */
+    private static String mailTitle(String title, String securityLevel) {
+        return "CONFIDENTIAL".equals(securityLevel) ? "[대외비 문서]" : title;
     }
 
     /** 대결 위임: 같은 법인, 활성, 유효기간 내, 위임 범위(agency_scope)가 문서 보안등급 이상인 경우만 인정 */

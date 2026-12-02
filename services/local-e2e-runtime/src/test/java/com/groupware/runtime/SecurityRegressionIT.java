@@ -102,6 +102,9 @@ class SecurityRegressionIT {
 
     @Autowired MockMvc mvc;
     @Autowired ObjectMapper om;
+    /** 알림 수신자 검증용 (실제 발송 동작은 그대로, 호출만 기록) */
+    @org.springframework.test.context.bean.override.mockito.MockitoSpyBean
+    com.groupware.runtime.common.NotificationMailer mailer;
 
     /** Keycloak 로그인 세션을 흉내낸다. 신원은 preferred_username 클레임에서만 온다. */
     private static RequestPostProcessor user(String userId, String... idpRoles) {
@@ -196,6 +199,58 @@ class SecurityRegressionIT {
         json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "APPROVE")).with(internal(ceoKr())), 200);
         // 완료 문서 재처리 차단
         json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "REJECT")).with(internal(ceoKr())), 409);
+    }
+
+    @Test @Order(16)
+    void 결재_알림은_다음결재자와_기안자에게만_가고_대외비는_제목을_싣지_않는다() throws Exception {
+        long capexId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "CAPEX_APPROVAL");
+        long docId = json(postJson("/approvals/documents",
+            Map.of("formId", capexId, "title", "secret-capex-title", "content", "c", "securityLevel", "CONFIDENTIAL")).with(staffKr()), 200)
+            .get("docId").asLong();
+
+        org.mockito.Mockito.clearInvocations(mailer);
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "APPROVE", "comment", "secret-comment"))
+            .with(internal(adminKr())), 200);
+        assertMailsTo("ceo.kr@company.local"); // 다음 단계 결재자에게만
+
+        org.mockito.Mockito.clearInvocations(mailer);
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "APPROVE")).with(internal(ceoKr())), 200);
+        assertMailsTo("staff.kr@company.local"); // 최종 완료 → 기안자에게만
+
+        // 일반 문서 반려도 기안자에게 가고, 제목은 그대로 실린다
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        long leaveDoc = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "leave-title")).with(staffKr()), 200)
+            .get("docId").asLong();
+        String approver = findDoc(json(get("/bff/v1/approvals/documents").with(staffKr()), 200), leaveDoc)
+            .get("steps").get(0).get("approver_user_id").asText();
+        org.mockito.Mockito.clearInvocations(mailer);
+        json(postJson("/approvals/documents/" + leaveDoc + "/decision", Map.of("decisionType", "REJECT", "comment", "no"))
+            .with(internal(user(approver, "EMPLOYEE", "admin.kr".equals(approver) ? "SYSTEM_ADMIN" : "EMPLOYEE"))), 200);
+        List<String[]> mails = sentMails();
+        assertThat(mails).hasSize(1);
+        assertThat(mails.get(0)[0]).isEqualTo("staff.kr@company.local");
+        assertThat(mails.get(0)[1]).contains("반려").contains("leave-title");
+    }
+
+    /** 이번 처리에서 보낸 알림이 정확히 이 수신자 한 명이고, 대외비 제목·의견이 실리지 않았는지 확인 */
+    private void assertMailsTo(String recipient) {
+        List<String[]> mails = sentMails();
+        assertThat(mails).hasSize(1);
+        assertThat(mails.get(0)[0]).isEqualTo(recipient);
+        assertThat(mails.get(0)[1] + mails.get(0)[2]).doesNotContain("secret-capex-title").doesNotContain("secret-comment");
+    }
+
+    /** 알림 발송 호출 기록: [수신자, 제목, 본문] */
+    private List<String[]> sentMails() {
+        org.mockito.ArgumentCaptor<String> to = org.mockito.ArgumentCaptor.forClass(String.class);
+        org.mockito.ArgumentCaptor<String> subject = org.mockito.ArgumentCaptor.forClass(String.class);
+        org.mockito.ArgumentCaptor<String> body = org.mockito.ArgumentCaptor.forClass(String.class);
+        org.mockito.Mockito.verify(mailer, org.mockito.Mockito.atLeast(0)).sendSilently(to.capture(), subject.capture(), body.capture());
+        List<String[]> out = new java.util.ArrayList<>();
+        for (int i = 0; i < to.getAllValues().size(); i++) {
+            out.add(new String[]{to.getAllValues().get(i), subject.getAllValues().get(i), body.getAllValues().get(i)});
+        }
+        return out;
     }
 
     @Test @Order(11)
