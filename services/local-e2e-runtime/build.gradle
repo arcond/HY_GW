@@ -12,4 +12,23 @@ dependencies {
     implementation 'com.github.librepdf:openpdf:2.0.3'
     runtimeOnly 'org.postgresql:postgresql'
     implementation project(':libs:common-authz')
+
+    // 실제 PostgreSQL(RLS) + 초기화 SQL로 보안 시나리오를 검증하는 통합 테스트
+    testImplementation 'org.springframework.security:spring-security-test'
+    testImplementation 'org.testcontainers:junit-jupiter'
+    testImplementation 'org.testcontainers:postgresql'
+}
+
+// Spring Boot 3.4.0 BOM의 Testcontainers 1.20.4는 Docker Engine 29+(최소 API 1.44)와 통신하지 못한다.
+// 1.21.4 이상으로 고정해 로컬 Docker Desktop·CI 러너 모두에서 통합 테스트가 실행되도록 한다.
+dependencyManagement {
+    dependencies {
+        dependencySet(group: 'org.testcontainers', version: '1.21.4') {
+            entry 'testcontainers'
+            entry 'junit-jupiter'
+            entry 'postgresql'
+            entry 'jdbc'
+            entry 'database-commons'
+        }
+    }
 }

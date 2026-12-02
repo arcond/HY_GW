@@ -1,23 +1,77 @@
-# Global Enterprise Groupware Platform (v2 — 실소스 패턴 통합 뼈대)
+# Global Enterprise Groupware Platform
 
-8개 참고 GitHub 저장소의 실제 소스 구조를 분석해 **전자결재·게시판(관리자 동적 추가 포함)·이메일 어댑터(Mailpit 개발 / Microsoft 365 상용 표준)**를 통합하고, **4계층 보안 아키텍처 + 하이브리드 내장형 권한 모듈(`common-authz`) + PostgreSQL RLS + ERP SSOT 동기화**를 적용한 멀티모듈 Git 프로젝트입니다.
+전자결재·게시판·관리자 콘솔을 핵심 도메인으로 하는 다법인(KR/CN/VN/ID) 그룹웨어 뼈대입니다.
+Keycloak OIDC(BFF 세션), 하이브리드 권한 모듈(`libs/common-authz`, RBAC + ABAC), PostgreSQL FORCE RLS,
+ERP SSOT 조직 정보(겸직·부서 계층)를 기반으로 합니다. 참고 저장소 매핑은 `docs/SOURCE_MAPPING.md`를 봅니다.
 
-## 주요 개선 사항 (v2)
-1. **8개 저장소 실소스 도메인 통합**: `docs/SOURCE_MAPPING.md` 참조 (대결/위임 `ApprovalAgencyEntity`, 계층형 결재양식, SLA 워크플로우 규칙, `ApprovalHistory` 상태전이 이력, 공지 읽음확인 `BoardReadReceiptEntity`, 트랜잭셔널 아웃박스 `EventOutboxEntity`).
-2. **`AuthContext` 자동 바인딩 (`click2approve` `IAccessScopeProvider` 패턴)**: `AuthContextArgumentResolver`가 Gateway/BFF 헤더에서 인증·법인·겸직·사내망 속성을 자동 주입합니다.
-3. **실제 JPA 엔티티 + PostgreSQL RLS 세션 격리**: `TenantRlsAspect`가 DB 트랜잭션 시작 시 `SET LOCAL app.current_company_code`를 실행해 4계층 데이터 격리를 강제합니다.
-4. **프론트엔드 TypeScript 빌드 검증 완료**: `frontend/portal-web`은 Vite + TypeScript로 실제 컴파일·번들링 검증을 통과했습니다.
+## 구성
 
-## 원격 Git 푸시 및 로컬 실행
+| 모듈 | 역할 |
+| --- | --- |
+| `libs/common-authz` | `AuthContext` 바인딩, `@RequireGroupwareAuthz` AOP, 정책 엔진, 사내망/프록시 판정 |
+| `services/local-e2e-runtime` | 로컬 실행 백엔드(`/bff/v1`, OIDC 로그인·CSRF·RLS·감사로그). `infra/Dockerfile.backend`로 빌드 |
+| `services/layer1~3-*` | 게이트웨이·BFF·도메인 서비스 분리 구조(목표 아키텍처) |
+| `frontend/portal-web` | React + Vite 포털 (`/bff`, `/oauth2` 를 백엔드로 프록시) |
+| `infra` | docker compose (PostgreSQL 16, Keycloak 26, Redis, Mailpit, backend), DB 초기화 SQL, realm |
+
+## 로컬 실행
+
 ```bash
-# 1. 내 원격 Git에 푸시
-cd global-groupware-platform
-git remote add origin <본인의_Git_저장소_URL>
-git push -u origin main
+# 1) 비밀값 파일 생성 — 각 값을 임의의 긴 문자열로 바꾼다. infra/.env 는 git에 올리지 않는다.
+cp infra/.env.example infra/.env
 
-# 2. 로컬 인프라(Keycloak, PostgreSQL 16 + RLS 스키마, Redis, Mailpit) 기동
-docker compose -f infra/docker-compose.yml up -d
+# 2) 인프라 + 백엔드 기동 (최초 기동 시 infra/db/*.sql, *.sh 가 순서대로 실행된다)
+docker compose -f infra/docker-compose.yml up -d --build
 
-# 3. 프론트엔드 로컬 실행
+# 3) 프론트엔드 — 로그인은 반드시 http://localhost:5173 에서 시작한다
 cd frontend/portal-web && npm install && npm run dev
 ```
+
+- 시드 사용자: `admin.kr`(SYSTEM_ADMIN, KR/VN/CN/ID 부서장 겸직), `ceo.kr`(KR 법인장), `staff.kr`, `staff.vn`. 비밀번호는 `GW_DEMO_USER_PASSWORD`.
+- **DB 초기화 SQL·realm 을 바꾼 경우** 볼륨을 지우고 다시 만들어야 반영된다: `docker compose -f infra/docker-compose.yml down -v` 후 2)를 다시 실행. (모든 로컬 데이터가 삭제된다)
+- 같은 compose 프로젝트 이름(`infra`)을 쓰는 다른 폴더의 스택이 떠 있으면 컨테이너 이름이 충돌하니 먼저 내린다.
+
+## 테스트
+
+```bash
+gradle test   # Docker 필요 (Testcontainers)
+```
+
+- `libs/common-authz`: 정책 엔진(법인 격리·ALL 쓰기·관리자·결재자·대외비), 클라이언트 IP/사내망 판정, IdP 역할 법인 범위 단위 테스트.
+- `services/local-e2e-runtime` `SecurityRegressionIT`: PostgreSQL 16 컨테이너에 `infra/db` 초기화 스크립트를 그대로 적용하고 앱은 `gw_app`으로 접속해
+  신원 헤더 위조, CSRF, 결재 순서·전결·타법인, 결재선 계산, 비밀댓글, 게시판 역할, 관리자 범위, RLS(세션 변수 없음·타법인 쓰기·감사로그 삭제)를 검증한다.
+- GitHub Actions(`.github/workflows/ci.yml`)가 PR·main 푸시마다 위 테스트와 프론트엔드 빌드를 실행한다.
+
+## 개발 규칙 (보안)
+
+### 1. 법인 격리 & RLS
+- 새 테이블에는 `company_code`(KR, CN, VN, ID, 전사 공통 `ALL`)를 넣는다.
+- 새 테이블은 `infra/db/07_app_grants_and_rls.sql` 의 배열에 **반드시 등록**한다. 등록하지 않으면 RLS가 걸리지 않는다.
+  - `tenant_only`: 활성 법인 행만 조회·쓰기 (결재 문서, 댓글, 감사로그 등)
+  - `shared_global`: 활성 법인 + `ALL` 행 조회, `ALL` 쓰기는 SYSTEM_ADMIN 트랜잭션만
+  - 같은 파일에서 `gw_app` 권한도 최소로 부여한다 (이력·감사 테이블은 SELECT/INSERT만).
+- DB 접근 메서드는 `@Transactional` 안에서 **가장 먼저** `rlsAudit.applyRls(ctx)` 를 호출한다.
+  `set_config(..., true)` 는 트랜잭션 범위라 트랜잭션 밖에서 호출하면 효과가 없고, 세션 변수가 없으면 어떤 행도 보이지 않는다(fail-closed).
+- 앱은 슈퍼유저가 아닌 `gw_app`(NOSUPERUSER, NOBYPASSRLS)으로만 접속한다.
+
+### 2. 권한 & 감사
+- 모든 API는 `AuthContext ctx` + `@RequireGroupwareAuthz(resource=..., action=...)` 를 붙인다. AOP는 활성 법인 + 행위 수준 사전 검사만 한다.
+- 리소스 단위 판정(보안등급, 결재자, 열람자, 대상 법인)은 **DB에서 조회한 값**으로 `PolicyEvaluator`를 다시 호출한다. 요청 본문 값은 판정 속성에 넣지 않는다.
+- 신원·역할·사내망은 서버가 계산한다: 사용자 = OIDC `preferred_username`, 법인·부서·직책 = ERP 배정(`user_dept_assignments`),
+  사내망 = `GROUPWARE_INTERNAL_NETWORKS` CIDR, 프록시 헤더는 `GROUPWARE_TRUSTED_PROXIES` 에서 온 경우만 신뢰. `X-Active-Company` 는 겸직 법인 선택에만 쓴다.
+- IdP(Keycloak) 역할은 `EMPLOYEE`, `SYSTEM_ADMIN` 만 그룹 전체에 적용된다. 법인 관리자는 ERP 배정의 `HR_ADMIN` 또는 Keycloak 역할 `HR_ADMIN_<법인>`(예: `HR_ADMIN_KR`)으로 부여한다.
+- 주요 변경·다운로드는 `rlsAudit.recordAudit(...)` 로 `central_audit_logs` 에 남긴다. 거부 직후 롤백되거나 읽기 전용 트랜잭션인 경우 `recordAuditIndependently(...)` 를 쓴다.
+
+### 3. 시간 & ERP SSOT
+- DB 시간은 `TIMESTAMPTZ`(UTC), 프론트엔드는 `formatUtcToLocal` 로 표시한다.
+- 사용자·조직(`erp_users`, `erp_departments`, `user_dept_assignments`)은 ERP 동기화가 원천이며 앱 계정은 읽기만 한다.
+- 결재선은 양식의 `default_steps_json` 과 부서 계층(`parent_dept_id`)으로 서버가 계산한다. 결재자를 찾지 못하면 기안을 거부한다(422).
+
+### 4. 주석
+- 신규·수정 코드에는 동작과 보안 의도를 설명하는 한글 주석을 단다.
+
+## 알려진 제약
+- `@RequireGroupwareAuthz` 사전 검사 거부는 `CENTRAL_AUDIT_LOG` 로거에만 남고 `central_audit_logs` 테이블에는 기록되지 않는다.
+  또한 사전 검사가 보안등급을 INTERNAL로 가정해, 사외망에서는 PUBLIC 문서 다운로드도 차단된다(안전 측 실패).
+- `services/layer3-hr-erp-sync` 는 메인 클래스가 없어 `bootJar` 가 실패한다(컴파일·테스트는 가능).
+- `services/layer1~3-*` 분리 서비스와 `local-e2e-runtime` 이 같은 기능을 중복 구현하고 있다. 어느 쪽을 기준으로 할지 결정이 필요하다.

@@ -42,7 +42,7 @@ public class EmbeddedHybridPolicyEvaluator implements PolicyEvaluator {
         // 3단계: 관리자 동적 추가(전자결재 양식 / 게시판) RBAC 검증
         if ("ADMIN_MANAGE".equals(action)) {
             if (!ctx.hasAnyRole(List.of("SYSTEM_ADMIN", "HR_ADMIN"))) {
-                return AuthzDecision.deny("RBAC_ADMIN_REQUIRED", "관리자(SYSTEM_ADMIN) 권한이 필요합니다.");
+                return AuthzDecision.deny("RBAC_ADMIN_REQUIRED", "활성 법인의 관리자(SYSTEM_ADMIN 또는 해당 법인 HR_ADMIN) 권한이 필요합니다.");
             }
             return AuthzDecision.allow("RBAC_ADMIN_OK");
         }
