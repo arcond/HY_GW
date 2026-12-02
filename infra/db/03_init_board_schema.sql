@@ -55,3 +55,21 @@ CREATE TABLE IF NOT EXISTS board_read_receipts (
 ALTER TABLE board_posts ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tenant_rls_board_posts ON board_posts
     USING (company_code = 'ALL' OR company_code = current_setting('app.current_company_code', true));
+
+-- [antwork BoardFileController 패턴] 게시판 첨부파일 메타데이터 테이블 (보안등급별 다운로드 통제)
+CREATE TABLE IF NOT EXISTS board_attachments (
+    file_id         BIGSERIAL PRIMARY KEY,
+    post_id         BIGINT       NOT NULL REFERENCES board_posts(post_id) ON DELETE CASCADE,
+    company_code    VARCHAR(10)  NOT NULL,
+    original_name   VARCHAR(255) NOT NULL,
+    stored_key      VARCHAR(255) UNIQUE NOT NULL, -- UUID 기반 객체 스토리지/로컬 저장 키 (Path Traversal 차단)
+    content_type    VARCHAR(100) NOT NULL,
+    file_size_bytes BIGINT       NOT NULL,
+    security_level  VARCHAR(20)  NOT NULL DEFAULT 'INTERNAL', -- PUBLIC(Edge 캐시 허용) / INTERNAL / CONFIDENTIAL(no-store)
+    uploaded_by     VARCHAR(64)  NOT NULL,
+    uploaded_at_utc TIMESTAMPTZ  NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC')
+);
+
+ALTER TABLE board_attachments ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_rls_board_attachments ON board_attachments
+    USING (company_code = 'ALL' OR company_code = current_setting('app.current_company_code', true));

@@ -12,3 +12,8 @@
 | **workflow-approval-system** | `Workflow`, `ApprovalStep`, `ApprovalHistory`(`fromStatus`→`toStatus` 감사 이력) | `ApprovalDocumentEntity`, `ApprovalHistoryEntity`(JPA 엔티티 + UTC 타임스탬프 전이 이력) |
 | **click2approve** | `IAccessScopeProvider`, `IAccessPolicy`, `IAuditContext`, `IEventOutboxRepository` | `AuthContextArgumentResolver`(요청별 검증 컨텍스트 자동 주입), `PolicyEvaluator`(하이브리드→OPA 교체점), `EventOutboxEntity`(트랜잭셔널 아웃박스) |
 | **neozhu/workflow** | 다단계 결재 워크플로우 설정(Workflow Configuration) 및 My Tasks 분리 개념 | 관리자 결재선/양식 동적 구성 API 및 프론트엔드 기안/결재함/관리자 탭 구조 |
+
+## v3 추가 이식 내역 (전자서명 · 결재 PDF 출력 · 게시판 첨부파일)
+- **SunghoPaint_Groupware (`SignatureController`)** → `services/layer3-approval-service/.../SignatureController.java`, `UserSignatureEntity`, `user_signatures` 테이블 (PNG/JPEG 512KB 검증 + SHA-256 해시 + RLS)
+- **SunghoPaint_Groupware (`PDFController`)** → `services/layer3-approval-service/.../ApprovalPdfController.java`, `ApprovalPdfExportService` (OpenPDF + 출력자/보안등급/UTC 워터마크 + ABAC `DOWNLOAD` 통제 + `no-store`)
+- **antwork (`BoardFileController`, `BoardFileValidatorService`)** → `services/layer3-board-service/.../BoardFileController.java`, `BoardFileValidatorService`, `board_attachments` 테이블 (확장자 화이트리스트 + Path Traversal 방어 + 보안등급별 Edge 캐싱/차단 분기)

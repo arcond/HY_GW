@@ -2,6 +2,8 @@ plugins { id 'org.springframework.boot' }
 dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-web'
     implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+    // 결재문서 PDF 생성용 오픈소스 라이브러리 (LGPL/MPL 라이선스 친화)
+    implementation 'com.github.librepdf:openpdf:2.0.3'
     runtimeOnly 'org.postgresql:postgresql'
     implementation project(':libs:common-authz')
 }

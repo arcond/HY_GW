@@ -88,3 +88,20 @@ CREATE TABLE IF NOT EXISTS approval_histories (
 ALTER TABLE approval_documents ENABLE ROW LEVEL SECURITY;
 CREATE POLICY tenant_rls_approval_documents ON approval_documents
     USING (company_code = current_setting('app.current_company_code', true));
+
+-- [SunghoPaint_Groupware SignatureController 패턴] 임직원 전자서명(Base64 PNG) 테이블
+CREATE TABLE IF NOT EXISTS user_signatures (
+    signature_id    BIGSERIAL PRIMARY KEY,
+    user_id         VARCHAR(64) NOT NULL,
+    company_code    VARCHAR(10) NOT NULL,
+    mime_type       VARCHAR(30) NOT NULL DEFAULT 'image/png',
+    image_base64    TEXT        NOT NULL, -- Canvas 또는 PNG 업로드 검증 후 Base64 저장
+    sha256_checksum VARCHAR(64) NOT NULL, -- 서명 위변조 검증용 해시
+    active_yn       BOOLEAN     NOT NULL DEFAULT TRUE,
+    updated_at_utc  TIMESTAMPTZ NOT NULL DEFAULT (NOW() AT TIME ZONE 'UTC'),
+    UNIQUE (user_id, company_code)
+);
+
+ALTER TABLE user_signatures ENABLE ROW LEVEL SECURITY;
+CREATE POLICY tenant_rls_user_signatures ON user_signatures
+    USING (company_code = current_setting('app.current_company_code', true));
