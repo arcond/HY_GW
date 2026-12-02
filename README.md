@@ -9,10 +9,24 @@ ERP SSOT 조직 정보(겸직·부서 계층)를 기반으로 합니다. 참고 
 | 모듈 | 역할 |
 | --- | --- |
 | `libs/common-authz` | `AuthContext` 바인딩, `@RequireGroupwareAuthz` AOP, 정책 엔진, 사내망/프록시 판정 |
-| `services/local-e2e-runtime` | 로컬 실행 백엔드(`/bff/v1`, OIDC 로그인·CSRF·RLS·감사로그). `infra/Dockerfile.backend`로 빌드 |
-| `services/layer1~3-*` | 게이트웨이·BFF·도메인 서비스 분리 구조(목표 아키텍처) |
+| `services/local-e2e-runtime` | **기준 백엔드**(`/bff/v1`, OIDC 로그인·CSRF·RLS·감사로그). `infra/Dockerfile.backend`로 빌드 |
+| `archive/layered-services` | 과거 계층 분리 뼈대(layer1~3). 빌드하지 않는 참고용 보관본 — 이유는 해당 폴더 README |
 | `frontend/portal-web` | React + Vite 포털 (`/bff`, `/oauth2` 를 백엔드로 프록시) |
 | `infra` | docker compose (PostgreSQL 16, Keycloak 26, Redis, Mailpit, backend), DB 초기화 SQL, realm |
+
+### 백엔드 패키지 (`com.groupware.runtime`)
+
+| 패키지 | 내용 |
+| --- | --- |
+| `portal` | `/me`, `/health` |
+| `approval` | 결재 양식·문서·결재 처리·PDF(`ApprovalController`), 전자서명(`SignatureController`), 결재선 계산(`ApprovalLineResolver`) |
+| `board` | 게시판·게시글·비밀댓글·읽음확인 |
+| `mail` | Mailpit 발송·받은편지함 |
+| `audit` | 관리자 감사 로그 조회 |
+| `common` | RLS·감사 기록(`DbAuditAndRlsSupport`), 사전 검사 거부 기록, 리소스 재판정(`ResourceAuthorizer`), 보안등급 규칙, 알림 메일 |
+| `security`, `config` | OIDC BFF 보안 설정, 로컬 CORS |
+
+새 도메인은 패키지를 하나 추가하고 `common` 의 공통 구성요소를 쓴다. 나중에 서비스를 분리해야 하면 패키지 단위로 떼어낸다.
 
 ## 로컬 실행
 
@@ -58,7 +72,7 @@ gradle test   # Docker 필요 (Testcontainers)
 - 모든 API는 `AuthContext ctx` + `@RequireGroupwareAuthz(resource=..., action=...)` 를 붙인다. AOP는 활성 법인 격리 + 관리자 RBAC 사전 검사만 하고,
   보안등급·사내망·열람자 같은 리소스 ABAC는 판정하지 않는다 (리소스를 아직 모르므로).
 - 사전 검사 거부는 `AuthzDenialRecorder` 구현체(`CentralAuditDenialRecorder`)가 `central_audit_logs` 에 사유 코드(`detail_json.reason`)와 함께 기록한다.
-- 리소스 단위 판정(보안등급, 결재자, 열람자, 대상 법인)은 **DB에서 조회한 값**으로 `PolicyEvaluator`를 다시 호출한다. 요청 본문 값은 판정 속성에 넣지 않는다.
+- 리소스 단위 판정(보안등급, 결재자, 열람자, 대상 법인)은 **DB에서 조회한 값**으로 `ResourceAuthorizer`(→ `PolicyEvaluator`)를 다시 호출한다. 요청 본문 값은 판정 속성에 넣지 않는다.
 - 신원·역할·사내망은 서버가 계산한다: 사용자 = OIDC `preferred_username`, 법인·부서·직책 = ERP 배정(`user_dept_assignments`),
   사내망 = `GROUPWARE_INTERNAL_NETWORKS` CIDR, 프록시 헤더는 `GROUPWARE_TRUSTED_PROXIES` 에서 온 경우만 신뢰. `X-Active-Company` 는 겸직 법인 선택에만 쓴다.
 - IdP(Keycloak) 역할은 `EMPLOYEE`, `SYSTEM_ADMIN` 만 그룹 전체에 적용된다. 법인 관리자는 ERP 배정의 `HR_ADMIN` 또는 Keycloak 역할 `HR_ADMIN_<법인>`(예: `HR_ADMIN_KR`)으로 부여한다.
@@ -72,7 +86,10 @@ gradle test   # Docker 필요 (Testcontainers)
 ### 4. 주석
 - 신규·수정 코드에는 동작과 보안 의도를 설명하는 한글 주석을 단다.
 
-## 알려진 제약
-- `layer3-*` 분리 서비스에는 `AuthzDenialRecorder` 구현체가 없어 사전 검사 거부가 `CENTRAL_AUDIT_LOG` 로거에만 남는다.
-- `services/layer3-hr-erp-sync` 는 메인 클래스가 없어 `bootJar` 가 실패한다(컴파일·테스트는 가능).
-- `services/layer1~3-*` 분리 서비스와 `local-e2e-runtime` 이 같은 기능을 중복 구현하고 있다. 어느 쪽을 기준으로 할지 결정이 필요하다.
+## 알려진 제약 (runtime 에 아직 없는 기능)
+- 게시판 첨부파일 업로드·다운로드 API가 없다 (`board_attachments` 테이블만 있음).
+- 전자서명 저장 시 이미지 형식·크기를 검증하지 않는다.
+- ERP 동기화가 없다. 사용자·조직은 `infra/db` 시드 데이터로만 채워진다.
+- 결재 처리 결과 알림 메일이 기안자가 아니라 `admin.kr` 로 고정 발송된다.
+
+위 기능의 과거 설계는 `archive/layered-services` 에 있으며, 옮길 때는 코드를 복사하지 않고 위 개발 규칙에 맞춰 다시 구현한다.
