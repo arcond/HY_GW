@@ -1,12 +1,8 @@
 rootProject.name = 'global-groupware-platform'
 
+// 기준 백엔드는 services/local-e2e-runtime 하나다.
+// 과거 계층 분리 뼈대(layer1~3)는 archive/layered-services 에 참고용으로만 보관하며 빌드하지 않는다.
 include(
     'libs:common-authz',
-    'services:layer1-api-gateway',
-    'services:layer2-portal-bff',
-    'services:layer3-hr-erp-sync',
-    'services:layer3-approval-service',
-    'services:layer3-board-service',
-    'services:layer3-mail-service',
     'services:local-e2e-runtime'
 )

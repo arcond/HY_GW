@@ -1,4 +1,4 @@
-package com.groupware.runtime.service;
+package com.groupware.runtime.approval;
 
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;

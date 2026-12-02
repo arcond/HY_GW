@@ -1,4 +1,4 @@
-package com.groupware.runtime.service;
+package com.groupware.runtime.common;
 
 import com.groupware.authz.audit.AuthzDenialRecorder;
 import com.groupware.authz.model.AuthContext;

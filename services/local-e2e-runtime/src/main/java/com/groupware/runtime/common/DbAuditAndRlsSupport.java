@@ -1,4 +1,4 @@
-package com.groupware.runtime.service;
+package com.groupware.runtime.common;
 
 import com.groupware.authz.model.AuthContext;
 import org.springframework.jdbc.core.JdbcTemplate;
