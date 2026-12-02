@@ -83,10 +83,12 @@ export const ApprovalPage: React.FC = () => {
     ctx.lineTo(e.clientX - rect.left, e.clientY - rect.top);
     ctx.stroke();
   };
-  const saveSignature = () => {
+  const saveSignature = async () => {
     if (!canvasRef.current) return;
-    setSignatureDataUrl(canvasRef.current.toDataURL("image/png"));
-    alert("전자서명이 Base64 PNG로 등록되었습니다.");
+    const saved = await setSignatureDataUrl(canvasRef.current.toDataURL("image/png"));
+    alert(saved
+      ? "전자서명이 등록되었습니다."
+      : "서명을 저장하지 못했습니다. 서명을 그린 뒤 다시 시도하세요 (빈 서명·512KB 초과는 거부됩니다).");
   };
   const clearCanvas = () => {
     const ctx = canvasRef.current?.getContext("2d");
@@ -261,7 +263,7 @@ export const ApprovalPage: React.FC = () => {
             onMouseLeave={() => setDrawing(false)}
           />
           <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-            <button className="btn btn-primary" onClick={saveSignature}>서명 저장</button>
+            <button className="btn btn-primary" onClick={() => void saveSignature()}>서명 저장</button>
             <button className="btn" onClick={clearCanvas}>지우기</button>
           </div>
           {signatureDataUrl && (
