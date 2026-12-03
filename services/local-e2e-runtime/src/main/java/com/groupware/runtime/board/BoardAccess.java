@@ -20,6 +20,11 @@ import java.util.TreeSet;
 @Component
 public class BoardAccess {
 
+    /** 게시판 소유 법인이 ALL/활성 법인이거나, 활성 법인에 공유된 게시판 (바인드 값 1개: 활성 법인). 테이블 별칭 없는 형태 */
+    public static final String BOARD_VISIBLE = "(company_code IN ('ALL', ?) OR board_id IN (SELECT gw_shared_board_ids()))";
+    /** 위와 같되 별칭 m 을 쓰는 형태 */
+    public static final String BOARD_VISIBLE_M = "(m.company_code IN ('ALL', ?) OR m.board_id IN (SELECT gw_shared_board_ids()))";
+
     private final JdbcTemplate jdbc;
 
     public BoardAccess(JdbcTemplate jdbc) {
@@ -40,7 +45,7 @@ public class BoardAccess {
         List<Map<String, Object>> boards = jdbc.queryForList(
             "SELECT board_id, company_code, allow_secret_comment, allow_attachment, " +
             "(write_roles && string_to_array(?, ',') OR ?) AS can_write FROM board_masters " +
-            "WHERE board_id = ? AND active_yn = TRUE AND company_code IN ('ALL', ?) " +
+            "WHERE board_id = ? AND active_yn = TRUE AND " + BOARD_VISIBLE + " " +
             "AND (read_roles && string_to_array(?, ',') OR ?)",
             roleCsv(ctx), isSystemAdmin(ctx), boardId, ctx.activeCompanyCode(), roleCsv(ctx), isSystemAdmin(ctx)
         );
@@ -51,7 +56,7 @@ public class BoardAccess {
     }
 
     /**
-     * 볼 수 있는 게시판에 속한, 활성 법인(또는 ALL) 게시글이면 행을 돌려준다. 아니면 404.
+     * 볼 수 있는(소유·ALL·공유) 게시판에 속한, 삭제되지 않은 게시글이면 행을 돌려준다. 아니면 404.
      * 반환 컬럼: post_id, board_id, company_code, author_user_id, security_level, allow_secret_comment, allow_attachment
      */
     public Map<String, Object> requireVisiblePost(AuthContext ctx, Long postId) {
@@ -59,9 +64,9 @@ public class BoardAccess {
             "SELECT p.post_id, p.board_id, p.company_code, p.author_user_id, p.security_level, " +
             "m.allow_secret_comment, m.allow_attachment " +
             "FROM board_posts p JOIN board_masters m ON m.board_id = p.board_id AND m.active_yn = TRUE " +
-            "WHERE p.post_id = ? AND p.company_code IN ('ALL', ?) AND m.company_code IN ('ALL', ?) " +
+            "WHERE p.post_id = ? AND p.deleted_at_utc IS NULL AND " + BOARD_VISIBLE_M + " " +
             "AND (m.read_roles && string_to_array(?, ',') OR ?)",
-            postId, ctx.activeCompanyCode(), ctx.activeCompanyCode(), roleCsv(ctx), isSystemAdmin(ctx)
+            postId, ctx.activeCompanyCode(), roleCsv(ctx), isSystemAdmin(ctx)
         );
         if (posts.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "게시글을 찾을 수 없습니다.");

@@ -20,6 +20,8 @@ export const AdminPage: React.FC = () => {
   const [bDesc, setBDesc] = useState("");
   const [bSecret, setBSecret] = useState(true);
   const [bReceipt, setBReceipt] = useState(false);
+  const [bShared, setBShared] = useState<CompanyCode[]>([]);
+  const shareCandidates = (["KR", "VN", "CN", "ID"] as CompanyCode[]).filter((c) => c !== bCompany);
 
   if (activeRole !== "SYSTEM_ADMIN") {
     return (
@@ -49,7 +51,9 @@ export const AdminPage: React.FC = () => {
       companyCode: bCompany, boardCode: bCode.toUpperCase(), boardName: bName,
       description: bDesc || `${bCompany} 법인 전용 게시판`,
       allowSecretComment: bSecret, allowAttachment: true, trackReadReceipt: bReceipt,
+      sharedCompanies: bCompany === "ALL" ? [] : bShared.filter((c) => c !== bCompany),
     });
+    setBShared([]);
     setBCode(""); setBName(""); setBDesc("");
     alert("새 게시판이 추가되었습니다. 게시판 메뉴에서 바로 확인할 수 있습니다.");
   };
@@ -134,6 +138,22 @@ export const AdminPage: React.FC = () => {
             <label><input type="checkbox" checked={bSecret} onChange={(e) => setBSecret(e.target.checked)} /> 비밀댓글 허용</label>
             <label><input type="checkbox" checked={bReceipt} onChange={(e) => setBReceipt(e.target.checked)} /> 공지 읽음 확인</label>
           </div>
+          {bCompany !== "ALL" && (
+            <fieldset style={{ border: "none", padding: 0, margin: "0 0 14px", fontSize: 13 }}>
+              <legend style={{ fontWeight: 600, marginBottom: 4 }}>공유 법인 (읽기·댓글 공유)</legend>
+              <div style={{ display: "flex", gap: 16 }}>
+                {shareCandidates.map((c) => (
+                  <label key={c}>
+                    <input
+                      type="checkbox"
+                      checked={bShared.includes(c)}
+                      onChange={(e) => setBShared(e.target.checked ? [...bShared, c] : bShared.filter((x) => x !== c))}
+                    /> {c}
+                  </label>
+                ))}
+              </div>
+            </fieldset>
+          )}
           <button type="submit" className="btn btn-primary">게시판 추가</button>
         </form>
         <div style={{ marginTop: 18 }}>
@@ -145,7 +165,7 @@ export const AdminPage: React.FC = () => {
                 <tr key={b.boardId}>
                   <td><span className="badge badge-slate">{b.companyCode}</span></td>
                   <td>{b.boardCode}</td><td>{b.boardName}</td>
-                  <td>{b.trackReadReceipt ? "읽음확인" : "일반"}</td>
+                  <td>{b.trackReadReceipt ? "읽음확인" : "일반"}{b.sharedCompanies.length > 0 && ` · 공유: ${b.sharedCompanies.join(", ")}`}</td>
                 </tr>
               ))}
             </tbody>

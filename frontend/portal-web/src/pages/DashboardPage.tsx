@@ -5,11 +5,10 @@ interface Props { onNavigate: (tab: string) => void; }
 
 /** [포털 메인 대시보드] — 활성 법인(company_code) 기준으로 모든 KPI·문서·공지를 실시간 격리 표시 */
 export const DashboardPage: React.FC<Props> = ({ onNavigate }) => {
-  const { activeCompany, activeRole, internalNetwork, documents, approvalCounts, posts, mails, formatUtcToLocal } = useGroupware();
+  const { activeCompany, activeRole, internalNetwork, documents, approvalCounts, recentPosts, recentPostsTotal, mails, formatUtcToLocal } = useGroupware();
 
   // 서버가 내려주는 문서는 본인이 관여한 문서뿐이다 (기안·결재·합의·참조)
   const companyDocs = documents.filter((d) => d.companyCode === activeCompany);
-  const companyPosts = posts.filter((p) => p.companyCode === "ALL" || p.companyCode === activeCompany);
   const unreadMails = mails.filter((m) => m.folder === "INBOX" && !m.isRead);
 
   return (
@@ -27,7 +26,7 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate }) => {
         </div>
         <div className="card" style={{ cursor: "pointer" }} onClick={() => onNavigate("board")}>
           <div className="kpi-label">법인 공지 · 게시글</div>
-          <div className="kpi-value">{companyPosts.length}건</div>
+          <div className="kpi-value">{recentPostsTotal}건</div>
           <div className="kpi-sub">전사(ALL) + {activeCompany} 법인 격리</div>
         </div>
         <div className="card">
@@ -83,7 +82,7 @@ export const DashboardPage: React.FC<Props> = ({ onNavigate }) => {
               <tr><th>구분</th><th>제목</th><th>작성시각 ({activeCompany} 현지)</th></tr>
             </thead>
             <tbody>
-              {companyPosts.slice(0, 5).map((p) => (
+              {recentPosts.slice(0, 5).map((p) => (
                 <tr key={p.postId}>
                   <td><span className="badge badge-blue">{p.companyCode}</span></td>
                   <td>{p.isPinned ? "📌 " : ""}{p.title}</td>

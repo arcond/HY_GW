@@ -36,9 +36,11 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
 import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.oauth2Login;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -447,9 +449,9 @@ class SecurityRegressionIT {
             .get("postId").asLong();
         json(postJson("/boards/posts/" + postId + "/comments", Map.of("content", "admin-secret", "isSecret", true)).with(adminKr()), 200);
 
-        assertThat(commentsOf(json(get("/bff/v1/boards/" + boardId + "/posts").with(ceoKr()), 200), postId))
+        assertThat(json(get("/bff/v1/boards/posts/" + postId).with(ceoKr()), 200).get("comments").toString())
             .doesNotContain("admin-secret").contains("비밀 댓글입니다.");
-        assertThat(commentsOf(json(get("/bff/v1/boards/" + boardId + "/posts").with(staffKr()), 200), postId))
+        assertThat(json(get("/bff/v1/boards/posts/" + postId).with(staffKr()), 200).get("comments").toString())
             .contains("admin-secret");
 
         // 타 법인 사용자의 댓글·읽음 처리, 존재하지 않는 게시글은 404
@@ -516,8 +518,7 @@ class SecurityRegressionIT {
             .andExpect(status().isForbidden()); // CSRF 토큰 없음
 
         // 목록에는 메타데이터만 나오고 저장 키는 노출되지 않는다
-        long boardId = boardId(json(get("/bff/v1/boards").with(staffKr()), 200), "KR_GENERAL");
-        String posts = json(get("/bff/v1/boards/" + boardId + "/posts").with(ceoKr()), 200).toString();
+        String posts = json(get("/bff/v1/boards/posts/" + postId).with(ceoKr()), 200).toString();
         assertThat(posts).contains("보고서.pdf").doesNotContain("stored_key");
     }
 
@@ -551,15 +552,222 @@ class SecurityRegressionIT {
     void 대외비_첨부는_조건밖에서_파일명도_가리고_다운로드를_막는다() throws Exception {
         long postId = krGeneralPost(staffKr(), "CONFIDENTIAL");
         long fileId = json(upload(postId, "인수합병_계획.pdf", PDF_BYTES).with(staffKr()), 200).get("fileId").asLong();
-        long boardId = boardId(json(get("/bff/v1/boards").with(staffKr()), 200), "KR_GENERAL");
 
-        assertThat(json(get("/bff/v1/boards/" + boardId + "/posts").with(ceoKr()), 200).toString())
+        assertThat(json(get("/bff/v1/boards/posts/" + postId).with(ceoKr()), 200).toString())
             .doesNotContain("인수합병_계획.pdf").contains("[대외비 첨부파일]");
-        assertThat(json(get("/bff/v1/boards/" + boardId + "/posts").with(internal(ceoKr())), 200).toString())
+        assertThat(json(get("/bff/v1/boards/posts/" + postId).with(internal(ceoKr())), 200).toString())
             .contains("인수합병_계획.pdf");
 
         mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(ceoKr())).andExpect(status().isForbidden());
         mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(internal(ceoKr()))).andExpect(status().isOk());
+    }
+
+    // ---------------------------------------------------------------- 게시판 목록/검색/조회수/수정/삭제/공유
+
+    private MockHttpServletRequestBuilder putJson(String path, Object body) throws Exception {
+        return put("/bff/v1" + path).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(om.writeValueAsString(body));
+    }
+
+    private long boardIdOf(String code, RequestPostProcessor who) throws Exception {
+        return boardId(json(get("/bff/v1/boards").with(who), 200), code);
+    }
+
+    private long newPost(long boardId, String title, String content, String level, RequestPostProcessor who) throws Exception {
+        return json(postJson("/boards/" + boardId + "/posts", Map.of("title", title, "content", content, "securityLevel", level)).with(who), 200)
+            .get("postId").asLong();
+    }
+
+    /** 목록 조회. params는 key,value 쌍 */
+    private MockHttpServletRequestBuilder listReq(long boardId, RequestPostProcessor who, String... params) {
+        MockHttpServletRequestBuilder req = get("/bff/v1/boards/" + boardId + "/posts").with(who);
+        for (int i = 0; i < params.length; i += 2) req.param(params[i], params[i + 1]);
+        return req;
+    }
+
+    private static JsonNode item(JsonNode page, long postId) {
+        for (JsonNode p : page.get("items")) if (p.get("post_id").asLong() == postId) return p;
+        return null;
+    }
+
+    private static String uniq() {
+        String s = Long.toString(System.nanoTime(), 36);
+        return s.substring(Math.max(0, s.length() - 8));
+    }
+
+    private static String dbString(String sql) throws SQLException {
+        try (Connection c = ownerConnection(); Statement st = c.createStatement(); ResultSet rs = st.executeQuery(sql)) {
+            return rs.next() ? rs.getString(1) : null;
+        }
+    }
+
+    @Test @Order(40)
+    void 게시글_목록은_페이지_크기와_검색조건을_검증한다() throws Exception {
+        long boardId = boardIdOf("KR_GENERAL", staffKr());
+        String tag = "pg" + uniq();
+        for (int i = 0; i < 25; i++) newPost(boardId, tag + "-" + i, "x", "INTERNAL", staffKr());
+
+        JsonNode p1 = json(listReq(boardId, staffKr(), "q", tag, "size", "20", "page", "1"), 200);
+        assertThat(p1.get("items")).hasSize(20);
+        assertThat(p1.get("total").asInt()).isEqualTo(25);
+        assertThat(p1.get("page").asInt()).isEqualTo(1);
+        assertThat(p1.get("size").asInt()).isEqualTo(20);
+        assertThat(p1.get("items").get(0).has("content_html")).isFalse(); // 목록에는 본문이 없다
+        JsonNode p2 = json(listReq(boardId, staffKr(), "q", tag, "size", "20", "page", "2"), 200);
+        assertThat(p2.get("items")).hasSize(5);
+        assertThat(json(listReq(boardId, staffKr(), "size", "20"), 200).get("total").asInt()).isGreaterThanOrEqualTo(25);
+
+        mvc.perform(listReq(boardId, staffKr(), "size", "15")).andExpect(status().isBadRequest());
+        mvc.perform(listReq(boardId, staffKr(), "page", "0")).andExpect(status().isBadRequest());
+        mvc.perform(listReq(boardId, staffKr(), "field", "FOO")).andExpect(status().isBadRequest());
+        mvc.perform(listReq(boardId, staffKr(), "q", "a".repeat(101))).andExpect(status().isBadRequest());
+        mvc.perform(listReq(boardId, staffKr(), "from", "2026-13-45")).andExpect(status().isBadRequest());
+    }
+
+    @Test @Order(41)
+    void 검색은_제목_작성자로_찾고_대외비_본문은_권한없는_조회자에게_오라클이_되지_않는다() throws Exception {
+        long boardId = boardIdOf("KR_GENERAL", staffKr());
+        String tag = "sr" + uniq();
+        long titleHit = newPost(boardId, "title-" + tag, "body", "INTERNAL", staffKr());
+        long secretByContent = newPost(boardId, "plain-" + uniq(), "secret-" + tag, "CONFIDENTIAL", staffKr());
+        long secretByTitle = newPost(boardId, "conf-title-" + tag, "zzz", "CONFIDENTIAL", staffKr());
+        long internalByContent = newPost(boardId, "plain-" + uniq(), "open-" + tag, "INTERNAL", staffKr());
+
+        // 제목 검색 (대외비 글의 제목은 그대로 검색된다)
+        JsonNode byTitle = json(listReq(boardId, ceoKr(), "q", tag, "field", "TITLE"), 200);
+        assertThat(item(byTitle, titleHit)).isNotNull();
+        assertThat(item(byTitle, secretByTitle)).isNotNull();
+        assertThat(item(byTitle, internalByContent)).isNull();
+
+        // 작성자 검색 (부분 일치)
+        assertThat(item(json(listReq(boardId, ceoKr(), "q", "staff.k", "field", "AUTHOR", "size", "80"), 200), titleHit)).isNotNull();
+        assertThat(item(json(listReq(boardId, ceoKr(), "q", "ceo.kr", "field", "AUTHOR", "size", "80"), 200), titleHit)).isNull();
+
+        // 제목+내용: 사외망(대외비 열람 불가)에서는 대외비 본문 일치가 걸러지고, 사내망에서는 보인다
+        JsonNode outside = json(listReq(boardId, ceoKr(), "q", tag, "size", "80"), 200);
+        assertThat(item(outside, titleHit)).isNotNull();
+        assertThat(item(outside, internalByContent)).isNotNull();
+        assertThat(item(outside, secretByTitle)).isNotNull();
+        assertThat(item(outside, secretByContent)).isNull();
+        JsonNode inside = json(listReq(boardId, internal(ceoKr()), "q", tag, "size", "80"), 200);
+        assertThat(item(inside, secretByContent)).isNotNull();
+    }
+
+    @Test @Order(42)
+    void 상세_조회는_조회수와_읽음을_올리고_목록에_댓글_첨부_개수가_반영된다() throws Exception {
+        long boardId = boardIdOf("KR_GENERAL", staffKr());
+        String tag = "vw" + uniq();
+        long postId = newPost(boardId, tag, "x", "INTERNAL", staffKr());
+        json(postJson("/boards/posts/" + postId + "/comments", Map.of("content", "c1")).with(ceoKr()), 200);
+        json(upload(postId, "a.pdf", PDF_BYTES).with(staffKr()), 200);
+
+        assertThat(item(json(listReq(boardId, staffKr(), "q", tag), 200), postId).get("view_count").asInt()).isZero();
+        JsonNode d1 = json(get("/bff/v1/boards/posts/" + postId).with(ceoKr()), 200);
+        JsonNode d2 = json(get("/bff/v1/boards/posts/" + postId).with(ceoKr()), 200);
+        assertThat(d2.get("view_count").asInt()).isEqualTo(d1.get("view_count").asInt() + 1);
+        assertThat(d2.get("view_count").asInt()).isEqualTo(2);
+        assertThat(d2.get("readCount").asInt()).isGreaterThanOrEqualTo(1);
+
+        JsonNode it = item(json(listReq(boardId, staffKr(), "q", tag), 200), postId);
+        assertThat(it.get("view_count").asInt()).isEqualTo(2);
+        assertThat(it.get("comment_count").asInt()).isEqualTo(1);
+        assertThat(it.get("attachment_count").asInt()).isEqualTo(1);
+        json(get("/bff/v1/boards/posts/999999").with(staffKr()), 404);
+    }
+
+    @Test @Order(43)
+    void 게시글_수정은_작성자만_가능하고_등급상향은_첨부에도_적용된다() throws Exception {
+        long boardId = boardIdOf("KR_GENERAL", staffKr());
+        String tag = "ed" + uniq();
+        long postId = newPost(boardId, tag, "old", "INTERNAL", staffKr());
+        long fileId = json(upload(postId, "e.pdf", PDF_BYTES).with(staffKr()), 200).get("fileId").asLong();
+
+        json(putJson("/boards/posts/" + postId, Map.of("title", tag + "-x", "content", "n", "securityLevel", "INTERNAL")).with(ceoKr()), 403);
+        json(putJson("/boards/posts/" + postId, Map.of("title", "  ", "content", "n", "securityLevel", "INTERNAL")).with(staffKr()), 400);
+        json(putJson("/boards/posts/" + postId, Map.of("title", "t", "content", "n", "securityLevel", "INTERNAL")).with(staffVn()), 404);
+
+        json(putJson("/boards/posts/" + postId, Map.of("title", tag + "-new", "content", "n", "securityLevel", "CONFIDENTIAL")).with(staffKr()), 200);
+        assertThat(item(json(listReq(boardId, staffKr(), "q", tag + "-new"), 200), postId).get("title").asText()).isEqualTo(tag + "-new");
+        assertThat(dbString("SELECT security_level FROM board_attachments WHERE file_id = " + fileId)).isEqualTo("CONFIDENTIAL");
+        // 등급이 올라간 첨부는 사외망에서 받을 수 없다
+        mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(ceoKr())).andExpect(status().isForbidden());
+
+        // 사외망에서는 대외비 글을 가림 본문으로 덮어쓰거나 등급을 내릴 수 없다
+        json(putJson("/boards/posts/" + postId, Map.of("title", tag + "-down", "content", "masked", "securityLevel", "INTERNAL")).with(staffKr()), 403);
+        mvc.perform(delete("/bff/v1/boards/posts/" + postId).with(csrf()).with(staffKr())).andExpect(status().isForbidden());
+        assertThat(dbString("SELECT security_level || '|' || content_html FROM board_posts WHERE post_id = " + postId)).isEqualTo("CONFIDENTIAL|n");
+        assertThat(json(get("/bff/v1/boards/posts/" + postId).with(staffKr()), 200).get("can_edit").asBoolean()).isFalse();
+        // 본문 누락은 400 (빈 본문으로 덮어쓰지 않음)
+        long post2 = newPost(boardId, tag + "b", "keep", "INTERNAL", staffKr());
+        json(putJson("/boards/posts/" + post2, Map.of("title", "t")).with(staffKr()), 400);
+    }
+
+    @Test @Order(44)
+    void 게시글_삭제는_소프트삭제이고_모든_경로에서_사라진다() throws Exception {
+        long boardId = boardIdOf("KR_GENERAL", staffKr());
+        String tag = "dl" + uniq();
+        long postId = newPost(boardId, tag, "x", "INTERNAL", staffKr());
+        long fileId = json(upload(postId, "d.pdf", PDF_BYTES).with(staffKr()), 200).get("fileId").asLong();
+        mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(internal(ceoKr()))).andExpect(status().isOk());
+
+        mvc.perform(delete("/bff/v1/boards/posts/" + postId).with(csrf()).with(ceoKr())).andExpect(status().isForbidden());
+        assertThat(item(json(listReq(boardId, staffKr(), "q", tag), 200), postId)).isNotNull();
+
+        json(delete("/bff/v1/boards/posts/" + postId).with(csrf()).with(staffKr()), 200);
+        assertThat(item(json(listReq(boardId, staffKr(), "q", tag), 200), postId)).isNull();
+        json(get("/bff/v1/boards/posts/" + postId).with(staffKr()), 404);
+        json(postJson("/boards/posts/" + postId + "/comments", Map.of("content", "x")).with(staffKr()), 404);
+        mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(internal(staffKr()))).andExpect(status().isNotFound());
+
+        // 행은 남고 삭제 표시만 된다
+        assertThat(dbString("SELECT deleted_by FROM board_posts WHERE post_id = " + postId + " AND deleted_at_utc IS NOT NULL"))
+            .isEqualTo("staff.kr");
+    }
+
+    @Test @Order(45)
+    void 공유_게시판은_소유법인과_공유법인이_읽고_글은_작성자_법인에_귀속된다() throws Exception {
+        JsonNode vnBoards = json(get("/bff/v1/boards").with(staffVn()), 200);
+        long erp = boardId(vnBoards, "ERP_REQUEST");
+        for (JsonNode b : vnBoards) {
+            if ("ERP_REQUEST".equals(b.get("board_code").asText())) {
+                assertThat(b.get("shared").asBoolean()).isTrue();
+                assertThat(b.get("shared_companies").toString()).contains("VN").contains("CN").contains("ID");
+            }
+        }
+        for (JsonNode b : json(get("/bff/v1/boards").with(staffKr()), 200)) {
+            if ("ERP_REQUEST".equals(b.get("board_code").asText())) assertThat(b.get("shared").asBoolean()).isFalse();
+        }
+
+        String tag = "sh" + uniq();
+        long postId = newPost(erp, tag, "vn body", "INTERNAL", staffVn());
+        assertThat(dbString("SELECT company_code FROM board_posts WHERE post_id = " + postId)).isEqualTo("VN");
+        json(postJson("/boards/posts/" + postId + "/comments", Map.of("content", "vn-comment")).with(staffVn()), 200);
+
+        assertThat(item(json(listReq(erp, staffKr(), "q", tag), 200), postId)).isNotNull();
+        JsonNode detail = json(get("/bff/v1/boards/posts/" + postId).with(staffKr()), 200);
+        assertThat(detail.get("comments").toString()).contains("vn-comment");
+        assertThat(detail.get("can_edit").asBoolean()).isFalse();
+        json(putJson("/boards/posts/" + postId, Map.of("title", "hack", "content", "x", "securityLevel", "INTERNAL")).with(staffKr()), 403);
+        json(putJson("/boards/posts/" + postId, Map.of("title", tag + "-v2", "content", "x", "securityLevel", "INTERNAL")).with(staffVn()), 200);
+
+        // KR 전용 게시판의 글은 VN에서 보이지 않는다
+        long krPost = newPost(boardIdOf("KR_GENERAL", staffKr()), "kr-only-" + tag, "x", "INTERNAL", staffKr());
+        json(get("/bff/v1/boards/posts/" + krPost).with(staffVn()), 404);
+    }
+
+    @Test @Order(46)
+    void 게시판_생성시_공유법인은_검증되고_저장된다() throws Exception {
+        String code = "KRS_" + uniq().toUpperCase().replaceAll("[^A-Z0-9]", "X");
+        json(postJson("/admin/boards", Map.of("boardCode", code + "A", "boardName", "x", "sharedCompanies", "VN")).with(adminKr()), 400);
+        json(postJson("/admin/boards", Map.of("boardCode", code + "B", "boardName", "x", "sharedCompanies", List.of("ZZ"))).with(adminKr()), 400);
+        json(postJson("/admin/boards", Map.of("boardCode", code + "C", "boardName", "x", "sharedCompanies", List.of("KR"))).with(adminKr()), 400);
+        json(postJson("/admin/boards", Map.of("boardCode", code + "D", "boardName", "x", "companyCode", "ALL", "sharedCompanies", List.of("VN")))
+            .with(adminKr()), 400);
+
+        JsonNode ok = json(postJson("/admin/boards", Map.of("boardCode", code, "boardName", "x", "sharedCompanies", List.of("VN", "CN"))).with(adminKr()), 200);
+        assertThat(ok.get("sharedCompanies").toString()).contains("VN").contains("CN");
+        assertThat(dbString("SELECT COUNT(*) FROM board_shared_companies WHERE board_id = " + ok.get("boardId").asLong())).isEqualTo("2");
+        // 실패한 요청은 게시판을 만들지 않는다
+        assertThat(dbString("SELECT board_id FROM board_masters WHERE board_code IN ('" + code + "A','" + code + "B','" + code + "C','" + code + "D')")).isNull();
     }
 
     // ---------------------------------------------------------------- 전자서명
@@ -651,10 +859,5 @@ class SecurityRegressionIT {
     private static JsonNode findDoc(JsonNode docs, long docId) {
         for (JsonNode d : docs) if (d.get("doc_id").asLong() == docId) return d;
         throw new AssertionError("문서 없음: " + docId);
-    }
-
-    private static String commentsOf(JsonNode posts, long postId) {
-        for (JsonNode p : posts) if (p.get("post_id").asLong() == postId) return p.get("comments").toString();
-        throw new AssertionError("게시글 없음: " + postId);
     }
 }
