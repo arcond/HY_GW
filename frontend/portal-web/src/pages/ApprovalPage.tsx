@@ -29,6 +29,7 @@ export const ApprovalPage: React.FC = () => {
   const {
     activeCompany, internalNetwork, userId,
     forms, draftDocument, updateDraft, discardDraft, decideDocument, downloadApprovalPdf,
+    uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment,
     approvalCounts, loadApprovalBox, loadParticipants, markReferenceRead,
     signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
   } = useGroupware();
@@ -52,6 +53,8 @@ export const ApprovalPage: React.FC = () => {
   const [urgent, setUrgent] = useState(false);
   /** 임시 저장 문서를 이어서 작성 중이면 그 docId (저장·상신이 PUT 으로 간다) */
   const [editingDocId, setEditingDocId] = useState<number | null>(null);
+  const [pendingFiles, setPendingFiles] = useState<File[]>([]);
+  const [existingFiles, setExistingFiles] = useState<ApprovalDocument["attachments"]>([]);
 
   // 전자서명 캔버스 Ref
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -95,6 +98,15 @@ export const ApprovalPage: React.FC = () => {
     setReferenceIds([]);
     setViewerIds([]);
     setUrgent(false);
+    setPendingFiles([]);
+    setExistingFiles([]);
+  };
+
+  const formatSize = (bytes: number) =>
+    bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : `${Math.max(1, Math.round(bytes / 1024))}KB`;
+
+  const removeExistingFile = async (fileId: number) => {
+    if (await deleteApprovalAttachment(fileId)) setExistingFiles((fs) => fs.filter((f) => f.fileId !== fileId));
   };
 
   const saveDraftForm = async (saveAsDraft: boolean) => {
@@ -112,8 +124,21 @@ export const ApprovalPage: React.FC = () => {
       viewerUserIds: viewerIds,
       saveAsDraft,
     };
-    const ok = editingDocId == null ? await draftDocument(req) : await updateDraft(editingDocId, req);
-    if (!ok) return;
+    const send = (r: typeof req) => (editingDocId == null ? draftDocument(r) : updateDraft(editingDocId, r));
+    // 첨부가 있으면 먼저 임시 저장으로 문서를 만들고(또는 갱신하고) 업로드한 뒤, 상신이면 PUT 으로 상신한다
+    const docId = await send(pendingFiles.length > 0 ? { ...req, saveAsDraft: true } : req);
+    if (docId == null) return;
+    if (pendingFiles.length > 0) {
+      const failed: File[] = [];
+      for (const f of pendingFiles) if (!(await uploadApprovalAttachment(docId, f))) failed.push(f);
+      if (failed.length > 0) {
+        // 상신하지 않고 임시 저장 상태로 남긴다. 실패한 파일만 남겨 다시 시도할 수 있게 한다.
+        setEditingDocId(docId);
+        setPendingFiles(failed);
+        return;
+      }
+      if (!saveAsDraft && (await updateDraft(docId, req)) == null) { setEditingDocId(docId); setPendingFiles([]); return; }
+    }
     resetCompose();
     setSelectedDocId(null);
     setBox(saveAsDraft ? "TEMP" : "DRAFTED");
@@ -135,6 +160,8 @@ export const ApprovalPage: React.FC = () => {
     setReferenceIds(d.draftLine?.referenceUserIds ?? []);
     setViewerIds(d.draftLine?.viewerUserIds ?? []);
     setEditingDocId(d.docId);
+    setExistingFiles(d.attachments);
+    setPendingFiles([]);
     setSubTab("draft");
   };
 
@@ -236,7 +263,7 @@ export const ApprovalPage: React.FC = () => {
               ) : (
                 <table className="table">
                   <thead>
-                    <tr><th>기안일</th><th>문서번호</th><th>양식 / 제목</th><th>기안자</th><th>보안</th><th>상태</th></tr>
+                    <tr><th>기안일</th><th>문서번호</th><th>양식 / 제목</th><th>기안자</th><th>첨부</th><th>보안</th><th>상태</th></tr>
                   </thead>
                   <tbody>
                     {boxDocs.map((d) => (
@@ -253,6 +280,7 @@ export const ApprovalPage: React.FC = () => {
                           <strong>{d.title}</strong>
                         </td>
                         <td>{d.drafterName}</td>
+                        <td style={{ whiteSpace: "nowrap" }}>{d.attachments.length > 0 ? `📎 ${d.attachments.length}` : ""}</td>
                         <td><span className={`badge ${d.securityLevel === "CONFIDENTIAL" ? "badge-red" : "badge-slate"}`}>{d.securityLevel}</span></td>
                         <td>
                           <span className={`badge ${d.status === "APPROVED" ? "badge-green" : d.status === "REJECTED" ? "badge-red" : d.status === "DRAFT" ? "badge-slate" : "badge-amber"}`}>
@@ -324,6 +352,16 @@ export const ApprovalPage: React.FC = () => {
                   <div style={{ background: "#f8fafc", padding: 14, borderRadius: 8, margin: "12px 0", whiteSpace: "pre-wrap" }}>
                     {selectedDoc.content}
                   </div>
+                  {selectedDoc.attachments.length > 0 && (
+                    <div style={{ marginBottom: 12, display: "flex", flexWrap: "wrap", gap: 6 }}>
+                      {/* 다운로드 허용 여부는 서버가 판정한다 (문서 참여자 + 사외망·대외비 조건은 403으로 돌아옴) */}
+                      {selectedDoc.attachments.map((a) => (
+                        <button key={a.fileId} className="btn btn-sm" onClick={() => void downloadApprovalAttachment(a.fileId, a.originalName)}>
+                          📎 {a.originalName} ({formatSize(a.fileSizeBytes)})
+                        </button>
+                      ))}
+                    </div>
+                  )}
 
                   {/* 결재 차례·대결·전결 가능 여부는 서버가 판정한다 (권한 없으면 403). 여기서는 버튼 구성만 단계 유형에 맞춘다 */}
                   {selectedDoc.status === "IN_PROGRESS" && box === "TODO" && currentStep && (
@@ -392,6 +430,29 @@ export const ApprovalPage: React.FC = () => {
           <div className="field">
             <label>기안 내용</label>
             <textarea value={draftContent} onChange={(e) => setDraftContent(e.target.value)} placeholder="품의 상세 내용을 입력하세요" />
+          </div>
+
+          <div className="field">
+            <label>첨부파일 (최대 10개, 파일당 20MB)</label>
+            <input
+              type="file"
+              multiple
+              onChange={(e) => { const picked = Array.from(e.target.files ?? []); setPendingFiles((fs) => [...fs, ...picked]); e.target.value = ""; }}
+            />
+            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+              {existingFiles.map((a) => (
+                <span key={a.fileId} className="badge badge-slate">
+                  📎 {a.originalName} ({formatSize(a.fileSizeBytes)}){" "}
+                  <button type="button" className="btn btn-sm btn-danger" onClick={() => void removeExistingFile(a.fileId)}>삭제</button>
+                </span>
+              ))}
+              {pendingFiles.map((f, i) => (
+                <span key={`${f.name}-${i}`} className="badge badge-amber">
+                  {f.name} ({formatSize(f.size)}){" "}
+                  <button type="button" className="btn btn-sm" onClick={() => setPendingFiles((fs) => fs.filter((_, j) => j !== i))}>제거</button>
+                </span>
+              ))}
+            </div>
           </div>
 
           <label style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 10 }}>

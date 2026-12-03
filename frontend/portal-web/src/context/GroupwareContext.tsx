@@ -53,6 +53,7 @@ export interface ApprovalDocument {
   createdAtUtc: string;
   /** 서버가 대외비 조건 밖이라 제목·내용을 가린 문서 */
   masked: boolean;
+  attachments: { fileId: number; originalName: string; fileSizeBytes: number }[];
 }
 
 /** 결재 문서함 (서버 box 파라미터와 같은 값) */
@@ -207,8 +208,12 @@ interface GroupwareContextValue {
   forms: ApprovalFormTemplate[];
   addApprovalForm: (f: Omit<ApprovalFormTemplate, "formId">) => Promise<void>;
   documents: ApprovalDocument[];
-  draftDocument: (d: DraftRequest) => Promise<boolean>;
-  updateDraft: (docId: number, d: DraftRequest) => Promise<boolean>;
+  /** 성공 시 docId, 서버가 거부하면 null */
+  draftDocument: (d: DraftRequest) => Promise<number | null>;
+  updateDraft: (docId: number, d: DraftRequest) => Promise<number | null>;
+  uploadApprovalAttachment: (docId: number, file: File) => Promise<boolean>;
+  deleteApprovalAttachment: (fileId: number) => Promise<boolean>;
+  downloadApprovalAttachment: (fileId: number, name: string) => Promise<void>;
   discardDraft: (docId: number) => Promise<boolean>;
   approvalCounts: ApprovalCounts;
   loadApprovalBox: (box: ApprovalBox) => Promise<ApprovalDocument[]>;
@@ -338,6 +343,11 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     currentStepOrder: Number(d.current_step_order),
     createdAtUtc: String(d.created_at_utc),
     masked: Boolean(d.masked),
+    attachments: ((Array.isArray(d.attachments) ? d.attachments : []) as Record<string, unknown>[]).map((a) => ({
+      fileId: Number(a.file_id),
+      originalName: String(a.original_name),
+      fileSizeBytes: Number(a.file_size_bytes || 0),
+    })),
     steps: rawSteps.map((s) => ({
       stepOrder: Number(s.step_order),
       approverId: String(s.approver_user_id),
@@ -543,15 +553,16 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     saveAsDraft: d.saveAsDraft,
   });
 
-  const sendDraft = async (path: string, method: "POST" | "PUT", d: DraftRequest): Promise<boolean> => {
+  const sendDraft = async (path: string, method: "POST" | "PUT", d: DraftRequest): Promise<number | null> => {
+    let docId: number;
     try {
-      await api(path, { method, body: draftBody(d) });
+      docId = Number((await api<{ docId: number }>(path, { method, body: draftBody(d) })).docId);
     } catch (e) {
       alert(`${d.saveAsDraft ? "임시 저장" : "기안"}이 거부되었습니다: ${e instanceof Error ? e.message : String(e)}`);
-      return false;
+      return null;
     }
     await refreshAll();
-    return true;
+    return docId;
   };
 
   const draftDocument = (d: DraftRequest) => sendDraft("/approvals/documents", "POST", d);
@@ -609,6 +620,48 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     const a = document.createElement("a");
     a.href = url;
     a.download = `${docNo}.pdf`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const uploadApprovalAttachment = async (docId: number, file: File): Promise<boolean> => {
+    const headers = requestHeaders("POST");
+    delete headers["Content-Type"]; // 멀티파트 boundary는 브라우저가 정한다
+    const form = new FormData();
+    form.append("file", file);
+    const res = await fetch(`/bff/v1/approvals/documents/${docId}/attachments`, {
+      method: "POST", credentials: "same-origin", headers, body: form,
+    });
+    if (!res.ok) {
+      alert(`첨부파일 "${file.name}" 업로드가 거부되었습니다 (${res.status}). 허용 형식·20MB 이하·문서당 10개 이하인지 확인하세요.`);
+      return false;
+    }
+    await refreshAll();
+    return true;
+  };
+
+  const deleteApprovalAttachment = async (fileId: number): Promise<boolean> => {
+    const res = await fetch(`/bff/v1/approvals/attachments/${fileId}`, { method: "DELETE", credentials: "same-origin", headers: requestHeaders("DELETE") });
+    if (!res.ok) {
+      alert(`첨부파일 삭제가 거부되었습니다 (${res.status}).`);
+      return false;
+    }
+    await refreshAll();
+    return true;
+  };
+
+  const downloadApprovalAttachment = async (fileId: number, name: string) => {
+    const res = await fetch(`/bff/v1/approvals/attachments/${fileId}`, { credentials: "same-origin", headers: requestHeaders("GET") });
+    if (!res.ok) {
+      alert(res.status === 403
+        ? "[서버 ABAC 차단] 문서 참여자가 아니거나 사외망/대외비 조건을 만족하지 않아 다운로드가 거부되었습니다."
+        : `첨부파일을 내려받을 수 없습니다 (${res.status}).`);
+      return;
+    }
+    const url = URL.createObjectURL(await res.blob());
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -698,7 +751,8 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       backendConnected, currentUser, activeCompany, setActiveCompany, allowedCompanies, activeRole,
       internalNetwork, logout, userId, userName,
       signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
-      forms, addApprovalForm, documents, draftDocument, updateDraft, discardDraft, decideDocument, downloadApprovalPdf,
+      forms, addApprovalForm, documents, draftDocument, updateDraft, discardDraft,
+      uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment, decideDocument, downloadApprovalPdf,
       approvalCounts, loadApprovalBox, loadParticipants, markReferenceRead,
       boards, addBoard, recentPosts, recentPostsTotal, boardPage, loadBoardPosts, loadPostDetail, addPost, updatePost, deletePost,
       downloadAttachment, addComment,

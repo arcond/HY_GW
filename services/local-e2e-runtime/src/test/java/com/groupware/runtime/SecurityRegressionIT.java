@@ -914,6 +914,102 @@ class SecurityRegressionIT {
         assertThat(findDoc(box("DRAFTED", staffKr()), normal).get("is_urgent").asBoolean()).isFalse();
     }
 
+    // ---------------------------------------------------------------- 결재 첨부파일
+
+    private MockHttpServletRequestBuilder approvalUpload(long docId, String fileName, byte[] content) {
+        return multipart("/bff/v1/approvals/documents/" + docId + "/attachments")
+            .file(new MockMultipartFile("file", fileName, "application/octet-stream", content))
+            .with(csrf());
+    }
+
+    /** staff.kr 의 LEAVE_REQ 임시 저장 문서 (결재선 admin.kr 단일) */
+    private long leaveDraft(String title, String securityLevel) throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        return json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", title, "content", "",
+            "securityLevel", securityLevel, "saveAsDraft", true)).with(staffKr()), 200).get("docId").asLong();
+    }
+
+    private void submitDraft(long docId, String title, String securityLevel, Object... extra) throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        java.util.Map<String, Object> body = new java.util.HashMap<>(Map.of("formId", leaveId, "title", title, "content", "x",
+            "securityLevel", securityLevel));
+        for (int i = 0; i < extra.length; i += 2) body.put((String) extra[i], extra[i + 1]);
+        json(putJson("/approvals/documents/" + docId, body).with(staffKr()), 200);
+    }
+
+    @Test @Order(52)
+    void 결재_첨부는_임시저장_기안자만_올리고_지우며_상신하면_잠긴다() throws Exception {
+        long docId = leaveDraft("att-draft", "INTERNAL");
+
+        JsonNode up = json(approvalUpload(docId, "계획서.pdf", PDF_BYTES).with(staffKr()), 200);
+        assertThat(up.get("originalName").asText()).isEqualTo("계획서.pdf");
+        assertThat(up.get("fileSizeBytes").asLong()).isEqualTo(PDF_BYTES.length);
+        long fileId = up.get("fileId").asLong();
+
+        JsonNode atts = findDoc(box("TEMP", staffKr()), docId).get("attachments");
+        assertThat(atts).hasSize(1);
+        assertThat(atts.get(0).get("file_id").asLong()).isEqualTo(fileId);
+        assertThat(atts.get(0).get("original_name").asText()).isEqualTo("계획서.pdf");
+        assertThat(atts.get(0).toString()).doesNotContain("stored_key");
+
+        // 기안자가 아니면 문서·파일 존재를 알 수 없다
+        json(approvalUpload(docId, "x.pdf", PDF_BYTES).with(internal(ceoKr())), 404);
+        json(deleteReq("/approvals/attachments/" + fileId).with(internal(ceoKr())), 404);
+        json(approvalUpload(999999999L, "x.pdf", PDF_BYTES).with(staffKr()), 404);
+
+        // 형식 검증 (게시판과 동일)
+        json(approvalUpload(docId, "run.exe", "MZ".getBytes()).with(staffKr()), 400);
+        json(approvalUpload(docId, "fake.pdf", "MZ\u0090\u0000".getBytes()).with(staffKr()), 400);
+        assertThat(findDoc(box("TEMP", staffKr()), docId).get("attachments")).hasSize(1);
+
+        // 임시 저장 중에는 기안자가 삭제 가능
+        long second = json(approvalUpload(docId, "b.txt", "hello".getBytes()).with(staffKr()), 200).get("fileId").asLong();
+        assertThat(json(deleteReq("/approvals/attachments/" + second).with(staffKr()), 200).get("deleted").asBoolean()).isTrue();
+        assertThat(findDoc(box("TEMP", staffKr()), docId).get("attachments")).hasSize(1);
+        json(deleteReq("/approvals/attachments/" + second).with(staffKr()), 404);
+
+        // 상신 후에는 추가·삭제 불가
+        submitDraft(docId, "att-submitted", "INTERNAL");
+        json(approvalUpload(docId, "late.pdf", PDF_BYTES).with(staffKr()), 409);
+        json(deleteReq("/approvals/attachments/" + fileId).with(staffKr()), 409);
+        assertThat(findDoc(box("DRAFTED", staffKr()), docId).get("attachments")).hasSize(1);
+    }
+
+    @Test @Order(53)
+    void 결재_첨부_다운로드는_참여자만_문서등급으로_판정되고_거부가_감사로그에_남는다() throws Exception {
+        long docId = leaveDraft("att-download", "INTERNAL");
+        long fileId = json(approvalUpload(docId, "plan.pdf", PDF_BYTES).with(staffKr()), 200).get("fileId").asLong();
+        submitDraft(docId, "att-download", "INTERNAL");
+
+        byte[] body = mvc.perform(get("/bff/v1/approvals/attachments/" + fileId).with(internal(staffKr())))
+            .andExpect(status().isOk())
+            .andExpect(header().string("Content-Disposition", org.hamcrest.Matchers.startsWith("attachment")))
+            .andExpect(header().string("Cache-Control", org.hamcrest.Matchers.containsString("no-store")))
+            .andReturn().getResponse().getContentAsByteArray();
+        assertThat(body).isEqualTo(PDF_BYTES);
+        mvc.perform(get("/bff/v1/approvals/attachments/" + fileId).with(internal(adminKr()))).andExpect(status().isOk()); // 결재자
+
+        mvc.perform(get("/bff/v1/approvals/attachments/" + fileId).with(internal(ceoKr()))).andExpect(status().isForbidden()); // 비참여자
+        mvc.perform(get("/bff/v1/approvals/attachments/" + fileId).with(staffKr())).andExpect(status().isForbidden());         // 사외망 INTERNAL
+        mvc.perform(get("/bff/v1/approvals/attachments/999999999").with(internal(staffKr()))).andExpect(status().isNotFound());
+        mvc.perform(get("/bff/v1/approvals/attachments/" + fileId).with(internal(staffVn()))).andExpect(status().isNotFound()); // 타 법인
+
+        assertThat(auditDecisions("resource_type = 'APPROVAL_ATTACHMENT' AND action_code = 'DOWNLOAD' AND resource_id = '" + fileId + "'"))
+            .contains("DENY", "ALLOW").endsWith("DENY");
+    }
+
+    @Test @Order(54)
+    void 결재_첨부는_열람자에게_결재_완료_뒤에만_내려간다() throws Exception {
+        long docId = leaveDraft("att-viewer", "INTERNAL");
+        long fileId = json(approvalUpload(docId, "view.pdf", PDF_BYTES).with(staffKr()), 200).get("fileId").asLong();
+        submitDraft(docId, "att-viewer", "INTERNAL", "viewerUserIds", List.of("ceo.kr"));
+
+        mvc.perform(get("/bff/v1/approvals/attachments/" + fileId).with(internal(ceoKr()))).andExpect(status().isForbidden());
+        assertThat(decide(docId, "APPROVE", adminKr(), 200).get("status").asText()).isEqualTo("APPROVED");
+        mvc.perform(get("/bff/v1/approvals/attachments/" + fileId).with(internal(ceoKr()))).andExpect(status().isOk());
+        assertThat(findDoc(box("REFERENCE", ceoKr()), docId).get("attachments")).hasSize(1);
+    }
+
     // ---------------------------------------------------------------- 전자서명
 
     @Test @Order(26)
