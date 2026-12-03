@@ -54,6 +54,51 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      # package-lock.json을 아직 저장소에 포함하지 않아 npm ci 대신 npm install 사용
-      - run: npm install --no-audit --no-fund
+      - run: npm ci --no-audit --no-fund
       - run: npm run build
+
+  # hytest 배포 구성(deploy/hytest: compose 덧씌움 + nginx + Keycloak /auth)을 그대로 띄우고 전자결재 E2E를 돌린다.
+  # 비밀값·인증서는 이 실행에서만 쓰는 임의 값이다.
+  hytest-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare CI-only secrets, TLS and realm
+        run: |
+          d="$RUNNER_TEMP/gw"; mkdir -p "$d/tls"
+          {
+            for k in GW_DB_OWNER_PASSWORD GW_APP_DB_PASSWORD KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_CLIENT_SECRET GW_DEMO_USER_PASSWORD; do
+              echo "$k=$(openssl rand -hex 24)"
+            done
+            echo "GW_PUBLIC_URL=https://localhost:9443"
+            echo "GW_BIND_ADDR=127.0.0.1:9443"
+            echo "GW_TLS_DIR=$d/tls"
+            # 러너에서는 접속이 도커 게이트웨이(172.x) 또는 루프백으로 들어온다
+            echo "GW_INTERNAL_NETWORKS=127.0.0.0/8,172.16.0.0/12"
+          } > "$d/.env"
+          openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 1 -subj /CN=localhost \
+            -addext subjectAltName=DNS:localhost -keyout "$d/tls/server.key" -out "$d/tls/server.crt" 2>/dev/null
+          mkdir -p infra/keycloak-hytest
+          sed 's#http://localhost:5173#https://localhost:9443#g' infra/keycloak/realm-groupware.json > infra/keycloak-hytest/realm-groupware.json
+      - name: Start hytest stack
+        run: docker compose -p hy-gw --env-file "$RUNNER_TEMP/gw/.env" -f infra/docker-compose.yml -f deploy/hytest/docker-compose.hytest.yml up -d --build
+      - name: Wait for Keycloak and backend
+        run: |
+          for _ in $(seq 1 72); do
+            oidc=$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:9443/auth/realms/global-groupware/.well-known/openid-configuration || true)
+            health=$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:9443/bff/v1/health || true)
+            [ "$oidc$health" = 200200 ] && exit 0
+            sleep 5
+          done
+          echo "not ready: oidc=$oidc health=$health"; exit 1
+      - name: Edge checks (admin console blocked, BFF requires login)
+        run: |
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:9443/auth/admin/)" = 403
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:9443/auth/realms/master/)" = 403
+          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:9443/bff/v1/me)" = 401
+      - name: Approval E2E
+        run: GW_E2E_URL=https://localhost:9443 GW_E2E_ENV="$RUNNER_TEMP/gw/.env" bash deploy/hytest/e2e-approval.sh
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose -p hy-gw --env-file "$RUNNER_TEMP/gw/.env" -f infra/docker-compose.yml -f deploy/hytest/docker-compose.hytest.yml logs --tail 150
