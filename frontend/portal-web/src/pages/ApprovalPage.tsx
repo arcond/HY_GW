@@ -11,6 +11,7 @@ const BOXES: { key: ApprovalBox; label: string }[] = [
   { key: "DECIDED", label: "결재 문서함" },
   { key: "REFERENCE", label: "참조/열람 문서함" },
   { key: "TEMP", label: "임시 저장" },
+  { key: "DEPT_DONE", label: "부서 기안 완료함" },
 ];
 
 const STEP_TYPE_LABEL: Record<string, string> = { APPROVAL: "결재", AGREEMENT: "합의", REFERENCE: "참조", VIEWER: "열람" };
@@ -256,7 +257,7 @@ export const ApprovalPage: React.FC = () => {
             <div className="card">
               <div className="card-header">
                 <span className="card-title">{BOXES.find((b) => b.key === box)?.label} ({activeCompany})</span>
-                <span className="badge badge-slate">내가 관여한 문서만 표시</span>
+                <span className="badge badge-slate">{box === "DEPT_DONE" ? "내 부서에서 기안해 완료된 문서" : "내가 관여한 문서만 표시"}</span>
               </div>
               {boxDocs.length === 0 ? (
                 <p style={{ color: "#64748b" }}>문서가 없습니다.</p>

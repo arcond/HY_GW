@@ -114,7 +114,7 @@ public class ApprovalAttachmentController {
     public ResponseEntity<Resource> download(AuthContext ctx, @PathVariable Long fileId) {
         rlsAudit.applyRls(ctx);
         List<Map<String, Object>> rows = jdbc.queryForList(
-            "SELECT a.doc_id, a.original_name, a.stored_key, a.content_type, d.company_code, d.security_level, d.status, d.drafter_user_id " +
+            "SELECT a.doc_id, a.original_name, a.stored_key, a.content_type, d.company_code, d.dept_id, d.security_level, d.status, d.drafter_user_id " +
             "FROM approval_attachments a JOIN approval_documents d ON d.doc_id = a.doc_id " +
             "WHERE a.file_id = ? AND d.company_code = ? AND d.status <> 'DISCARDED'",
             fileId, ctx.activeCompanyCode()

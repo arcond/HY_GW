@@ -114,6 +114,7 @@ public class ApprovalController {
      * - DECIDED   결재 문서함: 내가 결재·합의·대결한 문서
      * - REFERENCE 참조/열람 문서함: 내가 참조자, 또는 최종 승인된 문서의 열람자
      * - ALL       위 전체 (관여 문서, 임시 저장 제외)
+     * - DEPT_DONE 부서 기안 완료함: 내 활성 부서에서 기안해 최종 승인된 문서 (대외비는 관여자 아니면 가려짐)
      * 같은 법인이라도 관여하지 않은 문서는 목록에 나오지 않는다 (제목·내용 노출 차단).
      */
     private static final Map<String, String> BOX_CONDITIONS = Map.of(
@@ -127,6 +128,7 @@ public class ApprovalController {
             "AND s.step_order > d.current_step_order)",
         "DRAFTED", "d.drafter_user_id = :me AND " + SUBMITTED,
         "TEMP", "d.drafter_user_id = :me AND d.status = 'DRAFT'",
+        "DEPT_DONE", "d.status = 'APPROVED' AND d.dept_id = :dept",
         "DECIDED", "EXISTS (SELECT 1 FROM approval_line_steps s WHERE s.doc_id = d.doc_id AND " + LINE_STEP + " " +
             "AND s.decision_status <> 'PENDING' AND (s.approver_user_id = :me OR s.acted_by_user_id = :me))",
         "REFERENCE", "EXISTS (SELECT 1 FROM approval_line_steps s WHERE s.doc_id = d.doc_id " +
@@ -144,17 +146,12 @@ public class ApprovalController {
         if (condition == null) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "알 수 없는 문서함입니다: " + box);
         }
-        // 조건 문자열은 서버 상수이고, 사용자 값은 바인딩 파라미터로만 넣는다
-        int binds = condition.split(":me", -1).length - 1;
-        Object[] args = new Object[binds + 1];
-        args[0] = ctx.activeCompanyCode();
-        Arrays.fill(args, 1, args.length, ctx.userId());
         List<Map<String, Object>> docs = jdbc.queryForList(
             "SELECT d.doc_id, d.doc_no, d.company_code, d.dept_id, d.form_id, f.form_name, d.drafter_user_id, d.title, " +
             "d.payload_json::text AS payload_json, d.security_level, d.status, d.is_urgent, d.current_step_order, d.created_at_utc, d.completed_at_utc " +
             "FROM approval_documents d JOIN approval_form_templates f ON d.form_id = f.form_id " +
-            "WHERE d.company_code = ? AND " + condition.replace(":me", "?") + " ORDER BY d.doc_id DESC LIMIT 200",
-            args
+            "WHERE d.company_code = ? AND " + bindSql(condition) + " ORDER BY d.doc_id DESC LIMIT 200",
+            bindArgs(ctx, condition)
         );
         for (Map<String, Object> doc : docs) {
             Long docId = ((Number) doc.get("doc_id")).longValue();
@@ -200,15 +197,33 @@ public class ApprovalController {
     }
 
     private long countBox(AuthContext ctx, String condition) {
-        int binds = condition.split(":me", -1).length - 1;
-        Object[] args = new Object[binds + 1];
-        args[0] = ctx.activeCompanyCode();
-        Arrays.fill(args, 1, args.length, ctx.userId());
         Long n = jdbc.queryForObject(
-            "SELECT COUNT(*) FROM approval_documents d WHERE d.company_code = ? AND " + condition.replace(":me", "?"),
-            Long.class, args
+            "SELECT COUNT(*) FROM approval_documents d WHERE d.company_code = ? AND " + bindSql(condition),
+            Long.class, bindArgs(ctx, condition)
         );
         return n == null ? 0 : n;
+    }
+
+    // 조건 문자열은 서버 상수이고, 사용자 값(:me 사용자 ID, :dept 활성 부서)은 바인딩 파라미터로만 넣는다
+    private static final java.util.regex.Pattern BIND = java.util.regex.Pattern.compile(":me|:dept");
+
+    private static String bindSql(String condition) {
+        return BIND.matcher(condition).replaceAll("?");
+    }
+
+    private static Object[] bindArgs(AuthContext ctx, String condition) {
+        List<Object> args = new ArrayList<>();
+        args.add(ctx.activeCompanyCode());
+        java.util.regex.Matcher m = BIND.matcher(condition);
+        while (m.find()) args.add(":me".equals(m.group()) ? ctx.userId() : ctx.activeDeptId());
+        return args.toArray();
+    }
+
+    /** 같은 부서 구성원은 부서 기안 완료함의 완료 문서(대외비 제외)를 관여자처럼 내려받을 수 있다 */
+    static boolean isDeptReader(AuthContext ctx, Map<String, Object> doc) {
+        return "APPROVED".equals(String.valueOf(doc.get("status")))
+            && !"CONFIDENTIAL".equals(String.valueOf(doc.get("security_level")))
+            && ctx.activeDeptId() != null && ctx.activeDeptId().equals(String.valueOf(doc.get("dept_id")));
     }
 
     /** 참조자(또는 최종 승인 뒤 열람자)가 문서를 열면 읽음으로 표시한다 (본인 행만, 결재 권한과 무관) */
@@ -610,7 +625,7 @@ public class ApprovalController {
     }
 
     /**
-     * 결재 문서(PDF·첨부) 다운로드 판정. doc 에는 company_code, security_level, status, drafter_user_id 가 있어야 한다.
+     * 결재 문서(PDF·첨부) 다운로드 판정. doc 에는 company_code, dept_id, security_level, status, drafter_user_id 가 있어야 한다.
      * - 인가자 = 기안자 + 결재선 지정자 + 실제 처리한 대결자 + (최종 승인 뒤) 열람자. 요청자 본인을 임의로 넣지 않는다.
      * - 정책 엔진은 대외비에서만 인가자를 확인하므로, 등급과 무관하게 인가자(또는 시스템 관리자)만 허용한다.
      */
@@ -618,6 +633,7 @@ public class ApprovalController {
                                           Map<String, Object> doc, long docId) {
         Set<String> authorizedUsers = new HashSet<>();
         authorizedUsers.add(String.valueOf(doc.get("drafter_user_id")));
+        if (isDeptReader(ctx, doc)) authorizedUsers.add(ctx.userId());
         boolean approved = "APPROVED".equals(String.valueOf(doc.get("status")));
         jdbc.queryForList("SELECT approver_user_id, acted_by_user_id, step_type FROM approval_line_steps WHERE doc_id = ?", docId)
             .forEach(step -> {
@@ -645,7 +661,7 @@ public class ApprovalController {
     public ResponseEntity<byte[]> exportApprovalPdf(AuthContext ctx, @PathVariable Long docId) {
         rlsAudit.applyRls(ctx);
         List<Map<String, Object>> docs = jdbc.queryForList(
-            "SELECT doc_id, doc_no, company_code, title, security_level, status, drafter_user_id, payload_json::text AS payload_json, created_at_utc " +
+            "SELECT doc_id, doc_no, company_code, dept_id, title, security_level, status, drafter_user_id, payload_json::text AS payload_json, created_at_utc " +
             "FROM approval_documents WHERE doc_id = ? AND company_code = ?",
             docId, ctx.activeCompanyCode()
         );

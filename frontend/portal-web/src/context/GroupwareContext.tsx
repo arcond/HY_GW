@@ -57,7 +57,7 @@ export interface ApprovalDocument {
 }
 
 /** 결재 문서함 (서버 box 파라미터와 같은 값) */
-export type ApprovalBox = "TODO" | "UPCOMING" | "DRAFTED" | "DECIDED" | "REFERENCE" | "TEMP" | "ALL";
+export type ApprovalBox = "TODO" | "UPCOMING" | "DRAFTED" | "DECIDED" | "REFERENCE" | "TEMP" | "DEPT_DONE" | "ALL";
 
 export interface ApprovalCounts {
   todo: number;
