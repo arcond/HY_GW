@@ -431,6 +431,32 @@ class SecurityRegressionIT {
             .containsExactly("DENY", "ALLOW");
     }
 
+    @Test @Order(55)
+    void 부서_기안_완료함은_같은_부서의_완료_문서만_보여주고_대외비는_가린다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(adminKr()), 200), "LEAVE_REQ");
+        // admin.kr(IT 부서장) 기안 → ceo.kr 결재. staff.kr 은 같은 IT 부서지만 결재선 밖
+        long internalDoc = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "dept-internal")).with(adminKr()), 200)
+            .get("docId").asLong();
+        long confidentialDoc = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "dept-secret",
+            "securityLevel", "CONFIDENTIAL")).with(adminKr()), 200).get("docId").asLong();
+
+        // 진행 중에는 부서함에 없고 PDF도 거부
+        assertThat(contains(box("DEPT_DONE", staffKr()), internalDoc)).isFalse();
+        mvc.perform(get("/bff/v1/approvals/documents/" + internalDoc + "/pdf").with(internal(staffKr()))).andExpect(status().isForbidden());
+
+        decide(internalDoc, "APPROVE", ceoKr(), 200);
+        decide(confidentialDoc, "APPROVE", ceoKr(), 200);
+
+        // 완료 후: 같은 부서 staff.kr 에게 보이고 INTERNAL 은 PDF 허용, 대외비는 제목 가림 + PDF 거부
+        JsonNode docs = box("DEPT_DONE", internal(staffKr()));
+        assertThat(contains(docs, internalDoc)).isTrue();
+        assertThat(findDoc(docs, confidentialDoc).get("title").asText()).isEqualTo("[대외비 문서]");
+        mvc.perform(get("/bff/v1/approvals/documents/" + internalDoc + "/pdf").with(internal(staffKr()))).andExpect(status().isOk());
+        mvc.perform(get("/bff/v1/approvals/documents/" + confidentialDoc + "/pdf").with(internal(staffKr()))).andExpect(status().isForbidden());
+        // 다른 부서(HR) ceo.kr 의 부서함에는 없다 (결재자이지만 부서 문서가 아님)
+        assertThat(contains(box("DEPT_DONE", ceoKr()), internalDoc)).isFalse();
+    }
+
     @Test @Order(14)
     void 사외망에서도_PUBLIC_문서는_다운로드된다() throws Exception {
         // 이전에는 AOP 사전 검사가 보안등급을 INTERNAL로 가정해 PUBLIC 문서까지 막았다
