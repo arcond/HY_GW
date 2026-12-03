@@ -641,6 +641,10 @@ public class ApprovalController {
             "authorized_user_ids", authorizedUsers,
             "resource_id", String.valueOf(docId)
         ));
+        // 정책 엔진은 대외비에서만 관여자를 확인하므로, 결재 문서는 등급과 무관하게 관여자(또는 시스템 관리자)만 출력한다
+        if (decision.allowed() && !authorizedUsers.contains(ctx.userId()) && !ctx.hasAnyRole(List.of("SYSTEM_ADMIN"))) {
+            decision = AuthzDecision.deny("APPROVAL_PARTICIPANT_REQUIRED", "결재 문서의 기안자·결재선·참조·열람자만 출력할 수 있습니다.");
+        }
         if (!decision.allowed()) {
             // 거부 기록은 예외 롤백과 무관하게 남도록 별도 트랜잭션으로 저장
             rlsAudit.recordAuditIndependently(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), "DOWNLOAD", "DENY");
