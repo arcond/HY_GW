@@ -77,6 +77,10 @@ export interface BoardMaster {
   allowSecretComment: boolean;
   allowAttachment: boolean;
   trackReadReceipt: boolean;
+  /** 소유 법인 외에 읽기를 공유받은 법인 */
+  sharedCompanies: string[];
+  /** 활성 법인 소유가 아닌 공유받은 게시판 여부 */
+  shared: boolean;
 }
 
 export interface BoardComment {
@@ -105,11 +109,54 @@ export interface BoardPost {
   securityLevel: SecurityLevel;
   isPinned: boolean;
   attachments: BoardAttachment[];
-  readByUsers: string[];
   readCount?: number;
+  viewCount: number;
+  canEdit: boolean;
   comments: BoardComment[];
   createdAtUtc: string;
+  updatedAtUtc: string;
 }
+
+/** 게시글 목록 행 (본문·첨부·댓글 내용 없음) */
+export interface BoardPostSummary {
+  postId: number;
+  boardId: number;
+  companyCode: CompanyCode | "ALL";
+  authorUserId: string;
+  title: string;
+  securityLevel: SecurityLevel;
+  isPinned: boolean;
+  viewCount: number;
+  commentCount: number;
+  attachmentCount: number;
+  createdAtUtc: string;
+  updatedAtUtc: string;
+}
+
+export interface BoardPostPage {
+  items: BoardPostSummary[];
+  total: number;
+  page: number;
+  size: number;
+}
+
+export interface BoardPostQuery {
+  page?: number;
+  size?: number;
+  field?: "TITLE_CONTENT" | "TITLE" | "AUTHOR";
+  q?: string;
+  from?: string;
+  to?: string;
+}
+
+export interface BoardPostInput {
+  title: string;
+  content: string;
+  securityLevel: SecurityLevel;
+  isPinned: boolean;
+}
+
+export type NewBoard = Omit<BoardMaster, "boardId" | "sharedCompanies" | "shared"> & { sharedCompanies?: string[] };
 
 export interface MailItem {
   mailId: string;
@@ -163,13 +210,19 @@ interface GroupwareContextValue {
   downloadApprovalPdf: (docId: number, docNo: string) => Promise<void>;
 
   boards: BoardMaster[];
-  addBoard: (b: Omit<BoardMaster, "boardId">) => Promise<void>;
-  posts: BoardPost[];
-  loadBoardPosts: (boardId: number) => Promise<void>;
-  addPost: (p: Omit<BoardPost, "postId" | "readByUsers" | "comments" | "createdAtUtc" | "attachments">, file?: File) => Promise<void>;
+  addBoard: (b: NewBoard) => Promise<void>;
+  /** 대시보드용 최근 게시글 (첫 게시판 1페이지) */
+  recentPosts: BoardPostSummary[];
+  recentPostsTotal: number;
+  boardPage: BoardPostPage;
+  loadBoardPosts: (boardId: number, query?: BoardPostQuery) => Promise<BoardPostPage>;
+  /** 상세 조회 — 서버가 조회수·읽음을 함께 기록한다 */
+  loadPostDetail: (postId: number) => Promise<BoardPost>;
+  addPost: (boardId: number, p: BoardPostInput, file?: File) => Promise<void>;
+  updatePost: (postId: number, p: BoardPostInput) => Promise<void>;
+  deletePost: (postId: number) => Promise<void>;
   downloadAttachment: (fileId: number, name: string) => Promise<void>;
   addComment: (postId: number, content: string, isSecret: boolean) => Promise<void>;
-  markPostRead: (postId: number) => Promise<void>;
 
   mails: MailItem[];
   sendMail: (to: string, subject: string, body: string) => Promise<void>;
@@ -186,6 +239,61 @@ export interface DraftRequest {
 }
 
 const EMPTY_COUNTS: ApprovalCounts = { todo: 0, upcoming: 0, referenceUnread: 0, draftedInProgress: 0 };
+
+const EMPTY_BOARD_PAGE: BoardPostPage = { items: [], total: 0, page: 1, size: 20 };
+
+const mapPostPage = (r: Record<string, unknown>): BoardPostPage => ({
+  items: ((Array.isArray(r.items) ? r.items : []) as Record<string, unknown>[]).map((p) => ({
+    postId: Number(p.post_id),
+    boardId: Number(p.board_id),
+    companyCode: String(p.company_code) as CompanyCode | "ALL",
+    authorUserId: String(p.author_user_id),
+    title: String(p.title),
+    securityLevel: String(p.security_level) as SecurityLevel,
+    isPinned: Boolean(p.is_pinned),
+    viewCount: Number(p.view_count || 0),
+    commentCount: Number(p.comment_count || 0),
+    attachmentCount: Number(p.attachment_count || 0),
+    createdAtUtc: String(p.created_at_utc),
+    updatedAtUtc: String(p.updated_at_utc || p.created_at_utc),
+  })),
+  total: Number(r.total || 0),
+  page: Number(r.page || 1),
+  size: Number(r.size || 20),
+});
+
+const mapPostDetail = (p: Record<string, unknown>): BoardPost => {
+  const rawComments = (Array.isArray(p.comments) ? p.comments : []) as Record<string, unknown>[];
+  const rawAttachments = (Array.isArray(p.attachments) ? p.attachments : []) as Record<string, unknown>[];
+  return {
+    postId: Number(p.post_id),
+    boardId: Number(p.board_id),
+    companyCode: String(p.company_code) as CompanyCode | "ALL",
+    authorName: String(p.author_user_id),
+    title: String(p.title),
+    content: String(p.content_html || ""),
+    securityLevel: String(p.security_level) as SecurityLevel,
+    isPinned: Boolean(p.is_pinned),
+    attachments: rawAttachments.map((a) => ({
+      fileId: Number(a.file_id),
+      name: String(a.original_name),
+      sizeBytes: Number(a.file_size_bytes || 0),
+      securityLevel: String(a.security_level) as SecurityLevel,
+    })),
+    readCount: Number(p.readCount || 0),
+    viewCount: Number(p.view_count || 0),
+    canEdit: Boolean(p.can_edit),
+    createdAtUtc: String(p.created_at_utc),
+    updatedAtUtc: String(p.updated_at_utc || p.created_at_utc),
+    comments: rawComments.map((c) => ({
+      commentId: Number(c.comment_id),
+      authorName: String(c.author_user_id),
+      content: String(c.content),
+      isSecret: Boolean(c.is_secret),
+      createdAtUtc: String(c.created_at_utc),
+    })),
+  };
+};
 
 /** 서버 문서 행 → 화면 모델 */
 const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
@@ -260,7 +368,9 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const [documents, setDocuments] = useState<ApprovalDocument[]>([]);
   const [approvalCounts, setApprovalCounts] = useState<ApprovalCounts>(EMPTY_COUNTS);
   const [boards, setBoards] = useState<BoardMaster[]>([]);
-  const [posts, setPosts] = useState<BoardPost[]>([]);
+  const [recentPosts, setRecentPosts] = useState<BoardPostSummary[]>([]);
+  const [recentPostsTotal, setRecentPostsTotal] = useState(0);
+  const [boardPage, setBoardPage] = useState<BoardPostPage>(EMPTY_BOARD_PAGE);
   const [mails, setMails] = useState<MailItem[]>([]);
 
   // 신원·권한 헤더는 보내지 않는다. 인증은 HttpOnly 세션 쿠키, 쓰기 요청은 CSRF 토큰으로 보호된다.
@@ -331,12 +441,18 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         allowSecretComment: Boolean(b.allow_secret_comment),
         allowAttachment: Boolean(b.allow_attachment),
         trackReadReceipt: Boolean(b.track_read_receipt),
+        sharedCompanies: Array.isArray(b.shared_companies) ? b.shared_companies.map(String) : [],
+        shared: Boolean(b.shared),
       }));
       setBoards(mappedBoards);
 
       if (mappedBoards.length > 0) {
-        const postRows = await api<Record<string, unknown>[]>(`/boards/${mappedBoards[0].boardId}/posts`);
-        setPosts(mapPosts(postRows));
+        const recent = mapPostPage(await api<Record<string, unknown>>(`/boards/${mappedBoards[0].boardId}/posts?page=1&size=20`));
+        setRecentPosts(recent.items);
+        setRecentPostsTotal(recent.total);
+      } else {
+        setRecentPosts([]);
+        setRecentPostsTotal(0);
       }
 
       setMails(mailRows.map((m) => {
@@ -364,38 +480,6 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [api, activeCompany]);
 
   useEffect(() => { void refreshAll(); }, [refreshAll]);
-
-  const mapPosts = (rows: Record<string, unknown>[]): BoardPost[] =>
-    rows.map((p) => {
-      const rawComments = (Array.isArray(p.comments) ? p.comments : []) as Record<string, unknown>[];
-      const rawAttachments = (Array.isArray(p.attachments) ? p.attachments : []) as Record<string, unknown>[];
-      return {
-        postId: Number(p.post_id),
-        boardId: Number(p.board_id),
-        companyCode: String(p.company_code) as CompanyCode | "ALL",
-        authorName: String(p.author_user_id),
-        title: String(p.title),
-        content: String(p.content_html || ""),
-        securityLevel: String(p.security_level) as SecurityLevel,
-        isPinned: Boolean(p.is_pinned),
-        attachments: rawAttachments.map((a) => ({
-          fileId: Number(a.file_id),
-          name: String(a.original_name),
-          sizeBytes: Number(a.file_size_bytes || 0),
-          securityLevel: String(a.security_level) as SecurityLevel,
-        })),
-        readByUsers: [],
-        readCount: Number(p.readCount || 0),
-        createdAtUtc: String(p.created_at_utc),
-        comments: rawComments.map((c) => ({
-          commentId: Number(c.comment_id),
-          authorName: String(c.author_user_id),
-          content: String(c.content),
-          isSecret: Boolean(c.is_secret),
-          createdAtUtc: String(c.created_at_utc),
-        })),
-      };
-    });
 
   const formatUtcToLocal = (utcIso: string) => {
     try {
@@ -492,18 +576,29 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     URL.revokeObjectURL(url);
   };
 
-  const addBoard = async (b: Omit<BoardMaster, "boardId">) => {
+  const addBoard = async (b: NewBoard) => {
     await api("/admin/boards", { method: "POST", body: JSON.stringify(b) });
     await refreshAll();
   };
 
-  const loadBoardPosts = async (boardId: number) => {
-    const rows = await api<Record<string, unknown>[]>(`/boards/${boardId}/posts`);
-    setPosts(mapPosts(rows));
-  };
+  const loadBoardPosts = useCallback(async (boardId: number, query: BoardPostQuery = {}) => {
+    const qs = new URLSearchParams();
+    qs.set("page", String(query.page ?? 1));
+    qs.set("size", String(query.size ?? 20));
+    qs.set("field", query.field ?? "TITLE_CONTENT");
+    if (query.q?.trim()) qs.set("q", query.q.trim());
+    if (query.from) qs.set("from", query.from);
+    if (query.to) qs.set("to", query.to);
+    const result = mapPostPage(await api<Record<string, unknown>>(`/boards/${boardId}/posts?${qs.toString()}`));
+    setBoardPage(result);
+    return result;
+  }, [api]);
 
-  const addPost = async (p: Omit<BoardPost, "postId" | "readByUsers" | "comments" | "createdAtUtc" | "attachments">, file?: File) => {
-    const created = await api<{ postId: number }>(`/boards/${p.boardId}/posts`, { method: "POST", body: JSON.stringify(p) });
+  const loadPostDetail = useCallback(async (postId: number) =>
+    mapPostDetail(await api<Record<string, unknown>>(`/boards/posts/${postId}`)), [api]);
+
+  const addPost = async (boardId: number, p: BoardPostInput, file?: File) => {
+    const created = await api<{ postId: number }>(`/boards/${boardId}/posts`, { method: "POST", body: JSON.stringify(p) });
     if (file) {
       // 멀티파트 업로드: Content-Type은 브라우저가 boundary와 함께 정하도록 비워 둔다 (CSRF·법인 헤더만 전달)
       const headers = requestHeaders("POST");
@@ -517,7 +612,14 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         alert(`게시글은 등록됐지만 첨부파일 업로드가 거부되었습니다 (${res.status}). 허용 형식·20MB 이하인지 확인하세요.`);
       }
     }
-    await loadBoardPosts(p.boardId);
+  };
+
+  const updatePost = async (postId: number, p: BoardPostInput) => {
+    await api(`/boards/posts/${postId}`, { method: "PUT", body: JSON.stringify(p) });
+  };
+
+  const deletePost = async (postId: number) => {
+    await api(`/boards/posts/${postId}`, { method: "DELETE" });
   };
 
   const downloadAttachment = async (fileId: number, name: string) => {
@@ -539,12 +641,6 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const addComment = async (postId: number, content: string, isSecret: boolean) => {
     await api(`/boards/posts/${postId}/comments`, { method: "POST", body: JSON.stringify({ content, isSecret }) });
-    const target = posts.find((p) => p.postId === postId);
-    if (target) await loadBoardPosts(target.boardId);
-  };
-
-  const markPostRead = async (postId: number) => {
-    await api(`/boards/posts/${postId}/read`, { method: "POST" });
   };
 
   const logout = async () => {
@@ -567,7 +663,8 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
       forms, addApprovalForm, documents, draftDocument, decideDocument, downloadApprovalPdf,
       approvalCounts, loadApprovalBox, loadParticipants, markReferenceRead,
-      boards, addBoard, posts, loadBoardPosts, addPost, downloadAttachment, addComment, markPostRead,
+      boards, addBoard, recentPosts, recentPostsTotal, boardPage, loadBoardPosts, loadPostDetail, addPost, updatePost, deletePost,
+      downloadAttachment, addComment,
       mails, sendMail,
     }}>
       {children}
