@@ -58,7 +58,7 @@ public class ApprovalLineResolver {
     public record ResolvedStep(int stepOrder, String stepType, String role, String approverUserId, int timeoutHours) {}
 
     /** 최종 결재선: 순서 있는 결재·합의 단계 + 순서 없는 참조자 */
-    public record ResolvedLine(List<ResolvedStep> steps, List<String> referenceUserIds) {}
+    public record ResolvedLine(List<ResolvedStep> steps, List<String> referenceUserIds, List<String> viewerUserIds) {}
 
     /**
      * 양식 결재선에 기안자가 고른 합의자·참조자를 더한다.
@@ -66,10 +66,12 @@ public class ApprovalLineResolver {
      * - 추가 합의 단계는 양식 결재선의 마지막 단계 뒤에 붙는다.
      */
     public ResolvedLine resolveWithParticipants(String companyCode, String drafterUserId, String drafterDeptId,
-                                                String defaultStepsJson, Object rawAgreements, Object rawReferences) {
+                                                String defaultStepsJson, Object rawAgreements, Object rawReferences,
+                                                Object rawViewers) {
         List<ResolvedStep> base = resolve(companyCode, drafterUserId, drafterDeptId, defaultStepsJson);
         List<String> agreements = parseUserIds(rawAgreements, MAX_AGREEMENTS, "합의자");
         List<String> references = parseUserIds(rawReferences, MAX_REFERENCES, "참조자");
+        List<String> viewers = parseUserIds(rawViewers, MAX_REFERENCES, "열람자");
 
         Set<String> taken = new HashSet<>();
         taken.add(drafterUserId);
@@ -86,6 +88,12 @@ public class ApprovalLineResolver {
             }
             requireActiveMember(companyCode, id, "참조자");
         }
+        for (String id : viewers) {
+            if (!taken.add(id)) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "열람자는 기안자·결재자·합의자·참조자와 겹칠 수 없습니다: " + id);
+            }
+            requireActiveMember(companyCode, id, "열람자");
+        }
 
         // 추가 합의 단계는 양식 결재선 뒤에 순서대로 붙인다 (운영 그룹웨어와 같은 "결재 후 합의" 순서)
         List<ResolvedStep> merged = new ArrayList<>(base);
@@ -100,7 +108,7 @@ public class ApprovalLineResolver {
             ResolvedStep s = merged.get(i);
             numbered.add(new ResolvedStep(i + 1, s.stepType(), s.role(), s.approverUserId(), s.timeoutHours()));
         }
-        return new ResolvedLine(numbered, references);
+        return new ResolvedLine(numbered, references, viewers);
     }
 
     /** 요청의 사용자 ID 목록을 검증한다 (문자열 배열만, 중복 제거, 상한) */
