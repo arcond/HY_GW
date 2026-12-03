@@ -418,6 +418,19 @@ class SecurityRegressionIT {
             .containsExactly("DENY", "ALLOW");
     }
 
+    @Test @Order(51)
+    void 관여하지_않은_같은_법인_사내망_사용자는_INTERNAL_결재_PDF를_받을_수_없다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        long docId = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "pdf-acl")).with(staffKr()), 200)
+            .get("docId").asLong();
+        // ceo.kr: 같은 법인·사내망이지만 결재선(admin.kr) 밖 → 거부와 DENY 감사
+        mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(internal(ceoKr()))).andExpect(status().isForbidden());
+        // 결재자 admin.kr 은 허용
+        mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(internal(adminKr()))).andExpect(status().isOk());
+        assertThat(auditDecisions("resource_type = 'APPROVAL_DOC' AND resource_id = '" + docId + "' AND action_code = 'DOWNLOAD'"))
+            .containsExactly("DENY", "ALLOW");
+    }
+
     @Test @Order(14)
     void 사외망에서도_PUBLIC_문서는_다운로드된다() throws Exception {
         // 이전에는 AOP 사전 검사가 보안등급을 INTERNAL로 가정해 PUBLIC 문서까지 막았다
@@ -863,6 +876,7 @@ class SecurityRegressionIT {
         assertThat(contains(box("REFERENCE", ceoKr()), docId)).isFalse();
         assertThat(contains(box("ALL", ceoKr()), docId)).isFalse();
         assertThat(json(get("/bff/v1/approvals/inbox/counts").with(ceoKr()), 200).get("referenceUnread").asLong()).isEqualTo(before);
+        mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(internal(ceoKr()))).andExpect(status().isForbidden());
         assertThat(json(postJson("/approvals/documents/" + docId + "/read", Map.of()).with(ceoKr()), 200).get("updated").asInt()).isZero();
 
         org.mockito.Mockito.clearInvocations(mailer);
@@ -881,6 +895,7 @@ class SecurityRegressionIT {
         assertThat(json(postJson("/approvals/documents/" + docId + "/read", Map.of()).with(ceoKr()), 200).get("updated").asInt()).isEqualTo(1);
         assertThat(json(get("/bff/v1/approvals/inbox/counts").with(ceoKr()), 200).get("referenceUnread").asLong()).isEqualTo(before);
         decide(docId, "APPROVE", ceoKr(), 409); // 열람자는 결재 불가 (완료 문서)
+        mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(internal(ceoKr()))).andExpect(status().isOk());
     }
 
     @Test @Order(50)
