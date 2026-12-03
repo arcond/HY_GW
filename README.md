@@ -66,6 +66,7 @@ gradle test   # Docker 필요 (Testcontainers)
   - 같은 파일에서 `gw_app` 권한도 최소로 부여한다 (이력·감사 테이블은 SELECT/INSERT만).
   - 게시판은 예외: `infra/db/08_board_sharing_and_list.sql` 이 `board_masters/posts/attachments/comments` 정책을 덮어써 `board_shared_companies`에 등록된 공유 법인도 조회하게 한다 (쓰기는 자기 법인 행만). 게시판 정책을 바꿀 때는 08을 수정한다.
   - 전자결재 임시 저장·긴급·문서번호·열람자: `infra/db/09_approval_draft_viewer.sql` (`doc_no`는 상신 때 `approval_doc_no_seq`로 부여, 임시 저장 삭제는 `DISCARDED` 소프트 삭제, 열람자(`VIEWER`)는 최종 승인 뒤에만 문서를 본다).
+  - 전자결재 첨부: `infra/db/10_approval_attachments.sql` (임시 저장 문서에만 기안자가 올리고 지움, 다운로드는 결재 PDF와 같은 관여자 + 보안등급 판정).
 - DB 접근 메서드는 `@Transactional` 안에서 **가장 먼저** `rlsAudit.applyRls(ctx)` 를 호출한다.
   `set_config(..., true)` 는 트랜잭션 범위라 트랜잭션 밖에서 호출하면 효과가 없고, 세션 변수가 없으면 어떤 행도 보이지 않는다(fail-closed).
 - 앱은 슈퍼유저가 아닌 `gw_app`(NOSUPERUSER, NOBYPASSRLS)으로만 접속한다.

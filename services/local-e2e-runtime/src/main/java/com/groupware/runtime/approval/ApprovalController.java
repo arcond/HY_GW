@@ -172,6 +172,8 @@ public class ApprovalController {
                 "resource_id", String.valueOf(docId)
             ));
             doc.put("masked", !view.allowed());
+            doc.put("attachments", !view.allowed() ? List.of() : jdbc.queryForList(
+                "SELECT file_id, original_name, file_size_bytes FROM approval_attachments WHERE doc_id = ? ORDER BY file_id", docId));
             if (!view.allowed()) {
                 doc.put("title", "[대외비 문서]");
                 doc.put("payload_json", "{}");
@@ -607,6 +609,34 @@ public class ApprovalController {
         return scopes.stream().anyMatch(scope -> SecurityLevels.rank(scope, 0) >= required);
     }
 
+    /**
+     * 결재 문서(PDF·첨부) 다운로드 판정. doc 에는 company_code, security_level, status, drafter_user_id 가 있어야 한다.
+     * - 인가자 = 기안자 + 결재선 지정자 + 실제 처리한 대결자 + (최종 승인 뒤) 열람자. 요청자 본인을 임의로 넣지 않는다.
+     * - 정책 엔진은 대외비에서만 인가자를 확인하므로, 등급과 무관하게 인가자(또는 시스템 관리자)만 허용한다.
+     */
+    static AuthzDecision downloadDecision(JdbcTemplate jdbc, ResourceAuthorizer authorizer, AuthContext ctx,
+                                          Map<String, Object> doc, long docId) {
+        Set<String> authorizedUsers = new HashSet<>();
+        authorizedUsers.add(String.valueOf(doc.get("drafter_user_id")));
+        boolean approved = "APPROVED".equals(String.valueOf(doc.get("status")));
+        jdbc.queryForList("SELECT approver_user_id, acted_by_user_id, step_type FROM approval_line_steps WHERE doc_id = ?", docId)
+            .forEach(step -> {
+                if ("VIEWER".equals(String.valueOf(step.get("step_type"))) && !approved) return;
+                if (step.get("approver_user_id") != null) authorizedUsers.add(String.valueOf(step.get("approver_user_id")));
+                if (step.get("acted_by_user_id") != null) authorizedUsers.add(String.valueOf(step.get("acted_by_user_id")));
+            });
+        AuthzDecision decision = authorizer.evaluate(ctx, "APPROVAL_DOC", "DOWNLOAD", Map.of(
+            "company_code", doc.get("company_code"),
+            "security_level", String.valueOf(doc.get("security_level")),
+            "authorized_user_ids", authorizedUsers,
+            "resource_id", String.valueOf(docId)
+        ));
+        if (decision.allowed() && !authorizedUsers.contains(ctx.userId()) && !ctx.hasAnyRole(List.of("SYSTEM_ADMIN"))) {
+            return AuthzDecision.deny("APPROVAL_PARTICIPANT_REQUIRED", "결재 문서의 기안자·결재선·참조·열람자만 내려받을 수 있습니다.");
+        }
+        return decision;
+    }
+
     // ── PDF 출력 ─────────────────────────────────────────────
 
     @GetMapping("/approvals/documents/{docId}/pdf")
@@ -624,27 +654,7 @@ public class ApprovalController {
         }
         Map<String, Object> doc = docs.get(0);
 
-        // 열람 인가자 = 기안자 + 결재선 지정자 + 실제 처리한 대결자 + (최종 승인 뒤) 열람자 (요청자 본인을 임의로 넣지 않는다)
-        Set<String> authorizedUsers = new HashSet<>();
-        authorizedUsers.add(String.valueOf(doc.get("drafter_user_id")));
-        boolean approved = "APPROVED".equals(String.valueOf(doc.get("status")));
-        jdbc.queryForList("SELECT approver_user_id, acted_by_user_id, step_type FROM approval_line_steps WHERE doc_id = ?", docId)
-            .forEach(step -> {
-                if ("VIEWER".equals(String.valueOf(step.get("step_type"))) && !approved) return;
-                if (step.get("approver_user_id") != null) authorizedUsers.add(String.valueOf(step.get("approver_user_id")));
-                if (step.get("acted_by_user_id") != null) authorizedUsers.add(String.valueOf(step.get("acted_by_user_id")));
-            });
-
-        AuthzDecision decision = authorizer.evaluate(ctx, "APPROVAL_DOC", "DOWNLOAD", Map.of(
-            "company_code", doc.get("company_code"),
-            "security_level", String.valueOf(doc.get("security_level")),
-            "authorized_user_ids", authorizedUsers,
-            "resource_id", String.valueOf(docId)
-        ));
-        // 정책 엔진은 대외비에서만 관여자를 확인하므로, 결재 문서는 등급과 무관하게 관여자(또는 시스템 관리자)만 출력한다
-        if (decision.allowed() && !authorizedUsers.contains(ctx.userId()) && !ctx.hasAnyRole(List.of("SYSTEM_ADMIN"))) {
-            decision = AuthzDecision.deny("APPROVAL_PARTICIPANT_REQUIRED", "결재 문서의 기안자·결재선·참조·열람자만 출력할 수 있습니다.");
-        }
+        AuthzDecision decision = downloadDecision(jdbc, authorizer, ctx, doc, docId);
         if (!decision.allowed()) {
             // 거부 기록은 예외 롤백과 무관하게 남도록 별도 트랜잭션으로 저장
             rlsAudit.recordAuditIndependently(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), "DOWNLOAD", "DENY");
