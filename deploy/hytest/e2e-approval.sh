@@ -6,12 +6,16 @@
 # 남기는 것: 휴가 신청서 1건과 첨부 1개 (지우지 않는다)
 set -uo pipefail
 
-U=${GW_E2E_URL:-https://192.168.7.200:9443}
+U=${GW_E2E_URL:-https://192.168.7.200:8443/gw}
+# 8443 /gw/ 는 포털 관리자 게이트 뒤에 있다. 서버 안에서는 게이트 없는 점검 입구(127.0.0.1:8444)로 연결한다 (주소·쿠키는 그대로)
+CONNECT_TO=${GW_E2E_CONNECT_TO-192.168.7.200:8443:127.0.0.1:8444}
 ENVF=${GW_E2E_ENV:-/home/hy0000/projects/hy-gw-secrets/.env}
 PW=$(grep -m1 '^GW_DEMO_USER_PASSWORD=' "$ENVF" | cut -d= -f2- | tr -d '\r')
 [ -n "$PW" ] || { echo "데모 비밀번호를 $ENVF 에서 찾지 못했습니다." >&2; exit 2; }
 PY=$(command -v python3 || command -v python)
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
+# 모든 curl 호출에 연결 대상을 적용 (curl 은 $CURL_HOME/.curlrc 를 읽는다)
+if [ -n "$CONNECT_TO" ]; then printf 'connect-to = "%s"\n' "$CONNECT_TO" > "$W/.curlrc"; export CURL_HOME="$W"; fi
 pass=0; fail=0
 
 check() { if [ "$2" = "$3" ]; then echo "PASS  $1"; pass=$((pass+1)); else echo "FAIL  $1 (기대 $2, 실제 ${3:-없음})"; fail=$((fail+1)); fi; }

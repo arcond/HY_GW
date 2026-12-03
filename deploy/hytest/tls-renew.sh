@@ -46,5 +46,9 @@ else
   if [ -n "$(docker ps -q --filter name='^gw-web$' 2>/dev/null)" ]; then
     docker exec gw-web nginx -s reload && echo "nginx reload"
   fi
+  # 8443 입구(호스트 nginx, front/)도 같은 인증서를 쓴다
+  if systemctl is-active --quiet nginx 2>/dev/null; then
+    systemctl reload nginx && echo "8443 입구 nginx reload"
+  fi
 fi
 echo "CA 지문(SHA256): $(openssl x509 -in "$CA/ca.crt" -noout -fingerprint -sha256 | cut -d= -f2)"

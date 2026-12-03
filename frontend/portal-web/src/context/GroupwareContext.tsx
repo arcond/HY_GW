@@ -1,4 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { BASE, LOGIN_URL } from "../api/bffClient";
 
 export type CompanyCode = "KR" | "CN" | "VN" | "ID";
 export type SecurityLevel = "PUBLIC" | "INTERNAL" | "CONFIDENTIAL";
@@ -417,13 +418,13 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const api = useCallback(async <T,>(path: string, init: RequestInit = {}): Promise<T> => {
     const method = (init.method ?? "GET").toUpperCase();
-    const res = await fetch(`/bff/v1${path}`, {
+    const res = await fetch(`${BASE}bff/v1${path}`, {
       ...init,
       credentials: "same-origin",
       headers: { ...requestHeaders(method), ...((init.headers as Record<string, string> | undefined) ?? {}) },
     });
     if (res.status === 401) {
-      window.location.href = "/oauth2/authorization/keycloak";
+      window.location.href = LOGIN_URL;
       throw new Error("로그인이 필요합니다.");
     }
     if (!res.ok) {
@@ -610,7 +611,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const downloadApprovalPdf = async (docId: number, docNo: string) => {
-    const res = await fetch(`/bff/v1/approvals/documents/${docId}/pdf`, { credentials: "same-origin", headers: requestHeaders("GET") });
+    const res = await fetch(`${BASE}bff/v1/approvals/documents/${docId}/pdf`, { credentials: "same-origin", headers: requestHeaders("GET") });
     if (!res.ok) {
       alert(`[서버 ABAC 차단 (${res.status})] 사외망 또는 권한 부족으로 PDF 다운로드가 거부되었습니다.`);
       return;
@@ -629,7 +630,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     delete headers["Content-Type"]; // 멀티파트 boundary는 브라우저가 정한다
     const form = new FormData();
     form.append("file", file);
-    const res = await fetch(`/bff/v1/approvals/documents/${docId}/attachments`, {
+    const res = await fetch(`${BASE}bff/v1/approvals/documents/${docId}/attachments`, {
       method: "POST", credentials: "same-origin", headers, body: form,
     });
     if (!res.ok) {
@@ -641,7 +642,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const deleteApprovalAttachment = async (fileId: number): Promise<boolean> => {
-    const res = await fetch(`/bff/v1/approvals/attachments/${fileId}`, { method: "DELETE", credentials: "same-origin", headers: requestHeaders("DELETE") });
+    const res = await fetch(`${BASE}bff/v1/approvals/attachments/${fileId}`, { method: "DELETE", credentials: "same-origin", headers: requestHeaders("DELETE") });
     if (!res.ok) {
       alert(`첨부파일 삭제가 거부되었습니다 (${res.status}).`);
       return false;
@@ -651,7 +652,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const downloadApprovalAttachment = async (fileId: number, name: string) => {
-    const res = await fetch(`/bff/v1/approvals/attachments/${fileId}`, { credentials: "same-origin", headers: requestHeaders("GET") });
+    const res = await fetch(`${BASE}bff/v1/approvals/attachments/${fileId}`, { credentials: "same-origin", headers: requestHeaders("GET") });
     if (!res.ok) {
       alert(res.status === 403
         ? "[서버 ABAC 차단] 문서 참여자가 아니거나 사외망/대외비 조건을 만족하지 않아 다운로드가 거부되었습니다."
@@ -695,7 +696,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       delete headers["Content-Type"];
       const form = new FormData();
       form.append("file", file);
-      const res = await fetch(`/bff/v1/boards/posts/${created.postId}/attachments`, {
+      const res = await fetch(`${BASE}bff/v1/boards/posts/${created.postId}/attachments`, {
         method: "POST", credentials: "same-origin", headers, body: form,
       });
       if (!res.ok) {
@@ -713,7 +714,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const downloadAttachment = async (fileId: number, name: string) => {
-    const res = await fetch(`/bff/v1/boards/attachments/${fileId}`, { credentials: "same-origin", headers: requestHeaders("GET") });
+    const res = await fetch(`${BASE}bff/v1/boards/attachments/${fileId}`, { credentials: "same-origin", headers: requestHeaders("GET") });
     if (!res.ok) {
       alert(res.status === 403
         ? "[서버 ABAC 차단] 사외망이거나 열람 조건(대외비: 정규직 + 사내망)을 만족하지 않아 다운로드가 거부되었습니다."
@@ -735,9 +736,9 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const logout = async () => {
     try {
-      await fetch("/bff/v1/logout", { method: "POST", credentials: "same-origin", headers: requestHeaders("POST") });
+      await fetch(`${BASE}bff/v1/logout`, { method: "POST", credentials: "same-origin", headers: requestHeaders("POST") });
     } finally {
-      window.location.href = "/";
+      window.location.href = BASE;
     }
   };
 
