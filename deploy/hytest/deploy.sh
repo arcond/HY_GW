@@ -38,14 +38,29 @@ if [ ! -f "$SECRETS/.env" ]; then
   } > "'"$SECRETS"'/.env"'
   echo "새 .env 생성 (값은 출력하지 않음)"
 fi
-crt="$SECRETS/tls/server.crt"
-if [ ! -f "$crt" ] || ! openssl x509 -in "$crt" -noout -checkend 604800 >/dev/null; then
-  # shortcut: 자체 서명 90일 인증서. 브라우저 경고가 나며, 사내 CA가 생기면 그 CA로 교체한다
-  as_owner bash -c 'umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 90 -subj "/CN='"$PUBLIC_IP"'" \
-    -addext "subjectAltName=IP:'"$PUBLIC_IP"'" -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" \
-    -keyout "'"$SECRETS"'/tls/server.key" -out "'"$SECRETS"'/tls/server.crt" 2>/dev/null'
-  echo "새 TLS 인증서 생성: $(openssl x509 -in "$crt" -noout -enddate)"
-fi
+# TLS: 사설 CA 발급 + 매일 확인해 만료 30일 전 자동 갱신 (systemd 타이머)
+install -m 755 -o root -g root "$STAGE/tls-renew.sh" /usr/local/sbin/hy-gw-tls-renew
+cat > /etc/systemd/system/hy-gw-tls-renew.service <<'UNIT'
+[Unit]
+Description=hy-gw 9443 TLS certificate renewal
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hy-gw-tls-renew
+UNIT
+cat > /etc/systemd/system/hy-gw-tls-renew.timer <<'UNIT'
+[Unit]
+Description=Daily hy-gw 9443 TLS certificate check
+[Timer]
+OnBootSec=10min
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30min
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload
+systemctl enable --now hy-gw-tls-renew.timer >/dev/null
+/usr/local/sbin/hy-gw-tls-renew
 
 echo "== 4. 기존 DB 백업 (있으면)"
 if [ -d "$APP" ] && [ -n "$(compose ps -q postgres 2>/dev/null)" ]; then
@@ -78,4 +93,6 @@ compose ps --format 'table {{.Name}}\t{{.Status}}'
 echo "첫 화면: $(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/")  비로그인 /bff/v1/me: $(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/bff/v1/me") (401 기대)"
 echo "관리 콘솔 차단: $(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/auth/admin/") (403 기대)"
 echo "8443 포털: $(curl -sk -o /dev/null -w '%{http_code}' "https://$PUBLIC_IP:8443/api/auth-status")  8000 리스너: $(ss -ltn '( sport = :8000 )' | grep -c LISTEN)"
-echo "완료: $PUBLIC_URL"
+echo "인증서 검증(사설 CA): $(curl -s -o /dev/null -w '%{http_code}' --cacert "/home/$OWNER/projects/hy-gw-ca.crt" "$PUBLIC_URL/bff/v1/health") (200 기대)"
+systemctl list-timers hy-gw-tls-renew.timer --no-pager | sed -n 1,2p
+echo "완료: $PUBLIC_URL  (PC 신뢰 등록용 CA: /home/$OWNER/projects/hy-gw-ca.crt)"

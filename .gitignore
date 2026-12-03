@@ -14,3 +14,6 @@ frontend/portal-web/dist/
 .DS_Store
 services/local-e2e-runtime/storage/
 storage/
+
+# deploy.sh·CI가 만드는 공개 주소용 realm 사본
+infra/keycloak-hytest/
