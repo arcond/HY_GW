@@ -134,6 +134,10 @@ class SecurityRegressionIT {
         return post("/bff/v1" + path).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(om.writeValueAsString(body));
     }
 
+    private MockHttpServletRequestBuilder deleteReq(String path) {
+        return delete("/bff/v1" + path).with(csrf());
+    }
+
     private JsonNode json(MockHttpServletRequestBuilder req, int expectedStatus) throws Exception {
         String body = mvc.perform(req).andExpect(status().is(expectedStatus)).andReturn().getResponse().getContentAsString();
         return body.isBlank() ? om.nullNode() : om.readTree(body);
@@ -768,6 +772,131 @@ class SecurityRegressionIT {
         assertThat(dbString("SELECT COUNT(*) FROM board_shared_companies WHERE board_id = " + ok.get("boardId").asLong())).isEqualTo("2");
         // 실패한 요청은 게시판을 만들지 않는다
         assertThat(dbString("SELECT board_id FROM board_masters WHERE board_code IN ('" + code + "A','" + code + "B','" + code + "C','" + code + "D')")).isNull();
+    }
+
+    // ---------------------------------------------------------------- 임시 저장·긴급·열람자
+
+    @Test @Order(47)
+    void 임시저장_문서는_기안자만_이어서_상신하고_상신하면_문서번호가_붙는다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        long tempBefore = json(get("/bff/v1/approvals/inbox/counts").with(staffKr()), 200).get("temp").asLong();
+
+        org.mockito.Mockito.clearInvocations(mailer);
+        JsonNode created = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "draft-1", "content", "",
+            "saveAsDraft", true)).with(staffKr()), 200);
+        long docId = created.get("docId").asLong();
+        assertThat(created.get("status").asText()).isEqualTo("DRAFT");
+        assertThat(created.get("docNo").isNull()).isTrue();
+        assertThat(sentMails()).isEmpty();
+
+        assertThat(contains(box("TEMP", staffKr()), docId)).isTrue();
+        assertThat(contains(box("DRAFTED", staffKr()), docId)).isFalse();
+        assertThat(contains(box("ALL", staffKr()), docId)).isFalse();
+        assertThat(contains(box("TODO", adminKr()), docId)).isFalse();
+        assertThat(contains(box("ALL", adminKr()), docId)).isFalse();
+        assertThat(json(get("/bff/v1/approvals/inbox/counts").with(staffKr()), 200).get("temp").asLong()).isEqualTo(tempBefore + 1);
+
+        // 임시 저장 수정
+        JsonNode updated = json(putJson("/approvals/documents/" + docId, Map.of("formId", leaveId, "title", "draft-2", "content", "body",
+            "saveAsDraft", true)).with(staffKr()), 200);
+        assertThat(updated.get("status").asText()).isEqualTo("DRAFT");
+        assertThat(findDoc(box("TEMP", staffKr()), docId).get("title").asText()).isEqualTo("draft-2");
+
+        // 기안자가 아니면 문서 존재를 알 수 없다
+        json(putJson("/approvals/documents/" + docId, Map.of("formId", leaveId, "title", "hijack", "content", "x")).with(internal(ceoKr())), 404);
+        json(putJson("/approvals/documents/" + docId, Map.of("formId", leaveId, "title", "hijack", "content", "x")).with(internal(adminKr())), 404);
+
+        // 상신: 같은 docId, 문서번호·결재선·알림 생성
+        org.mockito.Mockito.clearInvocations(mailer);
+        JsonNode submitted = json(putJson("/approvals/documents/" + docId, Map.of("formId", leaveId, "title", "draft-3", "content", "body"))
+            .with(staffKr()), 200);
+        assertThat(submitted.get("docId").asLong()).isEqualTo(docId);
+        assertThat(submitted.get("status").asText()).isEqualTo("IN_PROGRESS");
+        assertThat(submitted.get("docNo").asText()).matches("^KR-\\d{4}-\\d{6}$");
+        assertThat(sentMails()).extracting(m -> m[0]).containsExactly("admin.kr@company.local");
+
+        JsonNode row = findDoc(box("DRAFTED", staffKr()), docId);
+        assertThat(row.get("doc_no").asText()).isEqualTo(submitted.get("docNo").asText());
+        assertThat(row.get("steps").get(0).get("approver_user_id").asText()).isEqualTo("admin.kr");
+        assertThat(contains(box("TEMP", staffKr()), docId)).isFalse();
+        assertThat(contains(box("TODO", adminKr()), docId)).isTrue();
+        assertThat(json(get("/bff/v1/approvals/inbox/counts").with(staffKr()), 200).get("temp").asLong()).isEqualTo(tempBefore);
+
+        // 상신된 문서는 다시 수정·삭제할 수 없다
+        json(putJson("/approvals/documents/" + docId, Map.of("formId", leaveId, "title", "again", "content", "x", "saveAsDraft", true)).with(staffKr()), 409);
+        json(deleteReq("/approvals/documents/" + docId).with(staffKr()), 409);
+    }
+
+    @Test @Order(48)
+    void 임시저장_삭제는_기안자만_하고_목록에서_사라진다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        long docId = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "draft-del", "content", "",
+            "saveAsDraft", true)).with(staffKr()), 200).get("docId").asLong();
+
+        json(deleteReq("/approvals/documents/" + docId).with(internal(ceoKr())), 404);
+        assertThat(contains(box("TEMP", staffKr()), docId)).isTrue();
+
+        JsonNode del = json(deleteReq("/approvals/documents/" + docId).with(staffKr()), 200);
+        assertThat(del.get("status").asText()).isEqualTo("DISCARDED");
+        assertThat(contains(box("TEMP", staffKr()), docId)).isFalse();
+        assertThat(contains(box("ALL", staffKr()), docId)).isFalse();
+        assertThat(contains(box("DRAFTED", staffKr()), docId)).isFalse();
+        json(deleteReq("/approvals/documents/" + docId).with(staffKr()), 409);
+        json(putJson("/approvals/documents/" + docId, Map.of("formId", leaveId, "title", "x", "content", "x")).with(staffKr()), 409);
+    }
+
+    @Test @Order(49)
+    void 열람자는_결재_완료_뒤에만_문서를_보고_완료_알림을_받는다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        // 결재선(부서장 admin.kr) 밖의 같은 법인 재직자 ceo.kr 을 열람자로 지정
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "x",
+            "referenceUserIds", List.of("ceo.kr"), "viewerUserIds", List.of("ceo.kr"))).with(staffKr()), 400);
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "x", "viewerUserIds", List.of("staff.kr"))).with(staffKr()), 400);
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "x", "viewerUserIds", List.of("admin.kr"))).with(staffKr()), 400);
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "x", "viewerUserIds", List.of("staff.vn"))).with(staffKr()), 422);
+
+        long before = json(get("/bff/v1/approvals/inbox/counts").with(ceoKr()), 200).get("referenceUnread").asLong();
+        long docId = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "viewer-leave",
+            "viewerUserIds", List.of("ceo.kr"))).with(staffKr()), 200).get("docId").asLong();
+
+        // 진행 중에는 열람자에게 어디에도 보이지 않는다
+        assertThat(contains(box("REFERENCE", ceoKr()), docId)).isFalse();
+        assertThat(contains(box("ALL", ceoKr()), docId)).isFalse();
+        assertThat(json(get("/bff/v1/approvals/inbox/counts").with(ceoKr()), 200).get("referenceUnread").asLong()).isEqualTo(before);
+        assertThat(json(postJson("/approvals/documents/" + docId + "/read", Map.of()).with(ceoKr()), 200).get("updated").asInt()).isZero();
+
+        org.mockito.Mockito.clearInvocations(mailer);
+        assertThat(decide(docId, "APPROVE", adminKr(), 200).get("status").asText()).isEqualTo("APPROVED");
+        assertThat(sentMails()).anySatisfy(m -> {
+            assertThat(m[0]).isEqualTo("ceo.kr@company.local");
+            assertThat(m[1]).startsWith("[결재 열람]").contains("viewer-leave");
+        });
+
+        // 완료 후: 참조/열람 문서함에 보이고 VIEWER 단계가 포함된다
+        JsonNode row = findDoc(box("REFERENCE", ceoKr()), docId);
+        boolean hasViewer = false;
+        for (JsonNode s : row.get("steps")) if ("VIEWER".equals(s.get("step_type").asText())) hasViewer = true;
+        assertThat(hasViewer).isTrue();
+        assertThat(json(get("/bff/v1/approvals/inbox/counts").with(ceoKr()), 200).get("referenceUnread").asLong()).isEqualTo(before + 1);
+        assertThat(json(postJson("/approvals/documents/" + docId + "/read", Map.of()).with(ceoKr()), 200).get("updated").asInt()).isEqualTo(1);
+        assertThat(json(get("/bff/v1/approvals/inbox/counts").with(ceoKr()), 200).get("referenceUnread").asLong()).isEqualTo(before);
+        decide(docId, "APPROVE", ceoKr(), 409); // 열람자는 결재 불가 (완료 문서)
+    }
+
+    @Test @Order(50)
+    void 긴급_문서는_목록에_표시되고_요청_메일_제목에_긴급이_붙는다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        org.mockito.Mockito.clearInvocations(mailer);
+        long docId = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "urgent-leave", "urgent", true)).with(staffKr()), 200)
+            .get("docId").asLong();
+        assertThat(findDoc(box("DRAFTED", staffKr()), docId).get("is_urgent").asBoolean()).isTrue();
+        assertThat(sentMails()).hasSize(1).allSatisfy(m -> {
+            assertThat(m[0]).isEqualTo("admin.kr@company.local");
+            assertThat(m[1]).startsWith("[긴급] ").contains("[결재 요청]");
+        });
+
+        long normal = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "normal-leave")).with(staffKr()), 200).get("docId").asLong();
+        assertThat(findDoc(box("DRAFTED", staffKr()), normal).get("is_urgent").asBoolean()).isFalse();
     }
 
     // ---------------------------------------------------------------- 전자서명

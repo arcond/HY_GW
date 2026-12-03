@@ -16,7 +16,7 @@ export interface ApprovalFormTemplate {
 }
 
 /** 결재선 행 유형: 결재, 합의, 참조(순서 없음) */
-export type ApprovalStepType = "APPROVAL" | "AGREEMENT" | "REFERENCE";
+export type ApprovalStepType = "APPROVAL" | "AGREEMENT" | "REFERENCE" | "VIEWER";
 
 export interface ApprovalStep {
   stepOrder: number;
@@ -34,15 +34,20 @@ export interface ApprovalStep {
 
 export interface ApprovalDocument {
   docId: number;
-  docNo: string;
+  /** 임시 저장 문서는 문서번호가 없다 */
+  docNo: string | null;
+  urgent: boolean;
+  /** 임시 저장 문서의 합의·참조·열람자 (이어서 작성용) */
+  draftLine?: { agreementUserIds: string[]; referenceUserIds: string[]; viewerUserIds: string[] };
   companyCode: CompanyCode;
   deptName: string;
+  formId: number;
   formName: string;
   drafterName: string;
   title: string;
   content: string;
   securityLevel: SecurityLevel;
-  status: "IN_PROGRESS" | "APPROVED" | "REJECTED";
+  status: "DRAFT" | "IN_PROGRESS" | "APPROVED" | "REJECTED";
   currentStepOrder: number;
   steps: ApprovalStep[];
   createdAtUtc: string;
@@ -51,13 +56,14 @@ export interface ApprovalDocument {
 }
 
 /** 결재 문서함 (서버 box 파라미터와 같은 값) */
-export type ApprovalBox = "TODO" | "UPCOMING" | "DRAFTED" | "DECIDED" | "REFERENCE" | "ALL";
+export type ApprovalBox = "TODO" | "UPCOMING" | "DRAFTED" | "DECIDED" | "REFERENCE" | "TEMP" | "ALL";
 
 export interface ApprovalCounts {
   todo: number;
   upcoming: number;
   referenceUnread: number;
   draftedInProgress: number;
+  temp: number;
 }
 
 /** 합의자·참조자로 고를 수 있는 같은 법인 재직자 */
@@ -202,6 +208,8 @@ interface GroupwareContextValue {
   addApprovalForm: (f: Omit<ApprovalFormTemplate, "formId">) => Promise<void>;
   documents: ApprovalDocument[];
   draftDocument: (d: DraftRequest) => Promise<boolean>;
+  updateDraft: (docId: number, d: DraftRequest) => Promise<boolean>;
+  discardDraft: (docId: number) => Promise<boolean>;
   approvalCounts: ApprovalCounts;
   loadApprovalBox: (box: ApprovalBox) => Promise<ApprovalDocument[]>;
   loadParticipants: () => Promise<ApprovalParticipant[]>;
@@ -236,9 +244,13 @@ export interface DraftRequest {
   securityLevel: SecurityLevel;
   agreementUserIds: string[];
   referenceUserIds: string[];
+  viewerUserIds: string[];
+  urgent: boolean;
+  /** true 면 임시 저장 (상신하지 않음) */
+  saveAsDraft: boolean;
 }
 
-const EMPTY_COUNTS: ApprovalCounts = { todo: 0, upcoming: 0, referenceUnread: 0, draftedInProgress: 0 };
+const EMPTY_COUNTS: ApprovalCounts = { todo: 0, upcoming: 0, referenceUnread: 0, draftedInProgress: 0, temp: 0 };
 
 const EMPTY_BOARD_PAGE: BoardPostPage = { items: [], total: 0, page: 1, size: 20 };
 
@@ -298,16 +310,25 @@ const mapPostDetail = (p: Record<string, unknown>): BoardPost => {
 /** 서버 문서 행 → 화면 모델 */
 const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
   let contentText = "";
+  let draftLine: ApprovalDocument["draftLine"];
   try {
     const parsed = JSON.parse(String(d.payload_json || "{}"));
     contentText = parsed.content || "";
+    const l = parsed.draftLine;
+    if (l) {
+      const ids = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
+      draftLine = { agreementUserIds: ids(l.agreementUserIds), referenceUserIds: ids(l.referenceUserIds), viewerUserIds: ids(l.viewerUserIds) };
+    }
   } catch { contentText = ""; }
   const rawSteps = (Array.isArray(d.steps) ? d.steps : []) as Record<string, unknown>[];
   return {
     docId: Number(d.doc_id),
-    docNo: String(d.doc_no),
+    docNo: d.doc_no ? String(d.doc_no) : null,
+    urgent: Boolean(d.is_urgent),
+    draftLine,
     companyCode: String(d.company_code) as CompanyCode,
     deptName: String(d.dept_id),
+    formId: Number(d.form_id),
     formName: String(d.form_name),
     drafterName: String(d.drafter_user_id),
     title: String(d.title),
@@ -510,21 +531,37 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     await refreshAll();
   };
 
-  const draftDocument = async (d: DraftRequest): Promise<boolean> => {
+  const draftBody = (d: DraftRequest) => JSON.stringify({
+    formId: d.formId,
+    title: d.title,
+    content: d.content,
+    securityLevel: d.securityLevel,
+    urgent: d.urgent,
+    agreementUserIds: d.agreementUserIds,
+    referenceUserIds: d.referenceUserIds,
+    viewerUserIds: d.viewerUserIds,
+    saveAsDraft: d.saveAsDraft,
+  });
+
+  const sendDraft = async (path: string, method: "POST" | "PUT", d: DraftRequest): Promise<boolean> => {
     try {
-      await api("/approvals/documents", {
-        method: "POST",
-        body: JSON.stringify({
-          formId: d.formId,
-          title: d.title,
-          content: d.content,
-          securityLevel: d.securityLevel,
-          agreementUserIds: d.agreementUserIds,
-          referenceUserIds: d.referenceUserIds,
-        }),
-      });
+      await api(path, { method, body: draftBody(d) });
     } catch (e) {
-      alert(`기안이 거부되었습니다: ${e instanceof Error ? e.message : String(e)}`);
+      alert(`${d.saveAsDraft ? "임시 저장" : "기안"}이 거부되었습니다: ${e instanceof Error ? e.message : String(e)}`);
+      return false;
+    }
+    await refreshAll();
+    return true;
+  };
+
+  const draftDocument = (d: DraftRequest) => sendDraft("/approvals/documents", "POST", d);
+  const updateDraft = (docId: number, d: DraftRequest) => sendDraft(`/approvals/documents/${docId}`, "PUT", d);
+
+  const discardDraft = async (docId: number): Promise<boolean> => {
+    try {
+      await api(`/approvals/documents/${docId}`, { method: "DELETE" });
+    } catch (e) {
+      alert(`삭제가 거부되었습니다: ${e instanceof Error ? e.message : String(e)}`);
       return false;
     }
     await refreshAll();
@@ -661,7 +698,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       backendConnected, currentUser, activeCompany, setActiveCompany, allowedCompanies, activeRole,
       internalNetwork, logout, userId, userName,
       signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
-      forms, addApprovalForm, documents, draftDocument, decideDocument, downloadApprovalPdf,
+      forms, addApprovalForm, documents, draftDocument, updateDraft, discardDraft, decideDocument, downloadApprovalPdf,
       approvalCounts, loadApprovalBox, loadParticipants, markReferenceRead,
       boards, addBoard, recentPosts, recentPostsTotal, boardPage, loadBoardPosts, loadPostDetail, addPost, updatePost, deletePost,
       downloadAttachment, addComment,

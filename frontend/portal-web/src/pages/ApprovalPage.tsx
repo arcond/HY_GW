@@ -9,10 +9,11 @@ const BOXES: { key: ApprovalBox; label: string }[] = [
   { key: "UPCOMING", label: "결재 예정" },
   { key: "DRAFTED", label: "기안 문서함" },
   { key: "DECIDED", label: "결재 문서함" },
-  { key: "REFERENCE", label: "참조 문서함" },
+  { key: "REFERENCE", label: "참조/열람 문서함" },
+  { key: "TEMP", label: "임시 저장" },
 ];
 
-const STEP_TYPE_LABEL: Record<string, string> = { APPROVAL: "결재", AGREEMENT: "합의", REFERENCE: "참조" };
+const STEP_TYPE_LABEL: Record<string, string> = { APPROVAL: "결재", AGREEMENT: "합의", REFERENCE: "참조", VIEWER: "열람" };
 
 const STATUS_LABEL: Record<string, string> = {
   PENDING: "대기", APPROVED: "승인", REJECTED: "반려", DELEGATED: "대결", ARBITRARY_APPROVED: "전결",
@@ -27,7 +28,7 @@ const statusBadge = (s: ApprovalStep["decisionStatus"]) =>
 export const ApprovalPage: React.FC = () => {
   const {
     activeCompany, internalNetwork, userId,
-    forms, draftDocument, decideDocument, downloadApprovalPdf,
+    forms, draftDocument, updateDraft, discardDraft, decideDocument, downloadApprovalPdf,
     approvalCounts, loadApprovalBox, loadParticipants, markReferenceRead,
     signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
   } = useGroupware();
@@ -47,6 +48,10 @@ export const ApprovalPage: React.FC = () => {
   const [participants, setParticipants] = useState<ApprovalParticipant[]>([]);
   const [agreementIds, setAgreementIds] = useState<string[]>([]);
   const [referenceIds, setReferenceIds] = useState<string[]>([]);
+  const [viewerIds, setViewerIds] = useState<string[]>([]);
+  const [urgent, setUrgent] = useState(false);
+  /** 임시 저장 문서를 이어서 작성 중이면 그 docId (저장·상신이 PUT 으로 간다) */
+  const [editingDocId, setEditingDocId] = useState<number | null>(null);
 
   // 전자서명 캔버스 Ref
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -68,10 +73,11 @@ export const ApprovalPage: React.FC = () => {
   }, [subTab, activeCompany, loadParticipants]);
 
   const selectedDoc = boxDocs.find((d) => d.docId === selectedDocId) ?? boxDocs[0] ?? null;
-  const orderedSteps = selectedDoc?.steps.filter((s) => s.stepType !== "REFERENCE") ?? [];
-  const referenceSteps = selectedDoc?.steps.filter((s) => s.stepType === "REFERENCE") ?? [];
+  const orderedSteps = selectedDoc?.steps.filter((s) => s.stepType !== "REFERENCE" && s.stepType !== "VIEWER") ?? [];
+  const referenceSteps = selectedDoc?.steps.filter((s) => s.stepType === "REFERENCE" || s.stepType === "VIEWER") ?? [];
   const currentStep = orderedSteps.find((s) => s.stepOrder === selectedDoc?.currentStepOrder);
   const myUnreadReference = referenceSteps.find((s) => s.approverId === userId && s.decisionStatus === "UNREAD");
+  const isTempBox = box === "TEMP";
 
   // 참조자가 문서를 열면 읽음 처리
   useEffect(() => {
@@ -81,25 +87,60 @@ export const ApprovalPage: React.FC = () => {
   const toggle = (list: string[], set: (v: string[]) => void, id: string) =>
     set(list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
 
-  const handleDraftSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const form = availableForms.find((f) => f.formId === selectedFormId) ?? availableForms[0];
-    if (!draftTitle.trim() || !form) return;
-    const ok = await draftDocument({
-      formId: form.formId,
-      title: draftTitle,
-      content: draftContent,
-      securityLevel: draftSec,
-      agreementUserIds: agreementIds,
-      referenceUserIds: referenceIds,
-    });
-    if (!ok) return;
+  const resetCompose = () => {
+    setEditingDocId(null);
     setDraftTitle("");
     setDraftContent("");
     setAgreementIds([]);
     setReferenceIds([]);
-    setBox("DRAFTED");
+    setViewerIds([]);
+    setUrgent(false);
+  };
+
+  const saveDraftForm = async (saveAsDraft: boolean) => {
+    const form = availableForms.find((f) => f.formId === selectedFormId) ?? availableForms[0];
+    if (!draftTitle.trim() || !form) { alert("제목을 입력하세요."); return; }
+    if (!saveAsDraft && !draftContent.trim()) { alert("기안 내용을 입력하세요."); return; }
+    const req = {
+      formId: form.formId,
+      title: draftTitle,
+      content: draftContent,
+      securityLevel: draftSec,
+      urgent,
+      agreementUserIds: agreementIds,
+      referenceUserIds: referenceIds,
+      viewerUserIds: viewerIds,
+      saveAsDraft,
+    };
+    const ok = editingDocId == null ? await draftDocument(req) : await updateDraft(editingDocId, req);
+    if (!ok) return;
+    resetCompose();
+    setSelectedDocId(null);
+    setBox(saveAsDraft ? "TEMP" : "DRAFTED");
     setSubTab("inbox");
+  };
+
+  const handleDraftSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void saveDraftForm(false);
+  };
+
+  const continueDraft = (d: ApprovalDocument) => {
+    setSelectedFormId(d.formId);
+    setDraftTitle(d.title);
+    setDraftContent(d.content);
+    setDraftSec(d.securityLevel);
+    setUrgent(d.urgent);
+    setAgreementIds(d.draftLine?.agreementUserIds ?? []);
+    setReferenceIds(d.draftLine?.referenceUserIds ?? []);
+    setViewerIds(d.draftLine?.viewerUserIds ?? []);
+    setEditingDocId(d.docId);
+    setSubTab("draft");
+  };
+
+  const removeDraft = async (d: ApprovalDocument) => {
+    if (!confirm(`임시 저장 문서 "${d.title}"을(를) 삭제하시겠습니까?`)) return;
+    if (await discardDraft(d.docId)) setSelectedDocId(null);
   };
 
   const decide = async (action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY") => {
@@ -114,7 +155,7 @@ export const ApprovalPage: React.FC = () => {
       alert("[ABAC 차단] 사외망 환경에서는 내부/대외비 결재 문서 PDF 다운로드가 차단됩니다.");
       return;
     }
-    void downloadApprovalPdf(selectedDoc.docId, selectedDoc.docNo);
+    void downloadApprovalPdf(selectedDoc.docId, selectedDoc.docNo ?? String(selectedDoc.docId));
   };
 
   // 전자서명 캔버스 드로잉
@@ -151,7 +192,8 @@ export const ApprovalPage: React.FC = () => {
   const boxCount = (key: ApprovalBox) =>
     key === "TODO" ? approvalCounts.todo
       : key === "UPCOMING" ? approvalCounts.upcoming
-      : key === "REFERENCE" ? approvalCounts.referenceUnread : 0;
+      : key === "REFERENCE" ? approvalCounts.referenceUnread
+      : key === "TEMP" ? approvalCounts.temp : 0;
 
   const participantLabel = (p: ApprovalParticipant) => `${p.fullName} (${p.userId}) · ${p.deptName}`;
 
@@ -194,7 +236,7 @@ export const ApprovalPage: React.FC = () => {
               ) : (
                 <table className="table">
                   <thead>
-                    <tr><th>기안일</th><th>양식 / 제목</th><th>기안자</th><th>보안</th><th>상태</th></tr>
+                    <tr><th>기안일</th><th>문서번호</th><th>양식 / 제목</th><th>기안자</th><th>보안</th><th>상태</th></tr>
                   </thead>
                   <tbody>
                     {boxDocs.map((d) => (
@@ -204,15 +246,17 @@ export const ApprovalPage: React.FC = () => {
                         onClick={() => setSelectedDocId(d.docId)}
                       >
                         <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>{formatUtcToLocal(d.createdAtUtc).slice(0, 12)}</td>
+                        <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>{d.docNo ?? "-"}</td>
                         <td>
-                          <div style={{ fontSize: 11.5, color: "#64748b" }}>{d.formName} · {d.docNo}</div>
+                          <div style={{ fontSize: 11.5, color: "#64748b" }}>{d.formName}</div>
+                          {d.urgent && <span className="badge badge-red" style={{ marginRight: 6 }}>긴급</span>}
                           <strong>{d.title}</strong>
                         </td>
                         <td>{d.drafterName}</td>
                         <td><span className={`badge ${d.securityLevel === "CONFIDENTIAL" ? "badge-red" : "badge-slate"}`}>{d.securityLevel}</span></td>
                         <td>
-                          <span className={`badge ${d.status === "APPROVED" ? "badge-green" : d.status === "REJECTED" ? "badge-red" : "badge-amber"}`}>
-                            {d.status === "IN_PROGRESS" ? "진행중" : d.status === "APPROVED" ? "완료" : "반려"}
+                          <span className={`badge ${d.status === "APPROVED" ? "badge-green" : d.status === "REJECTED" ? "badge-red" : d.status === "DRAFT" ? "badge-slate" : "badge-amber"}`}>
+                            {d.status === "DRAFT" ? "임시 저장" : d.status === "IN_PROGRESS" ? "진행중" : d.status === "APPROVED" ? "완료" : "반려"}
                           </span>
                         </td>
                       </tr>
@@ -228,17 +272,25 @@ export const ApprovalPage: React.FC = () => {
               ) : selectedDoc.masked ? (
                 <div className="security-banner">
                   <strong>[ABAC 접근 차단 — 대외비 문서]</strong><br />
-                  대외비(CONFIDENTIAL) 문서({selectedDoc.docNo})는 정규직 + 사내망/VPN 접속에서만 제목·내용을 볼 수 있습니다. 서버가 내용을 가렸습니다.
+                  대외비(CONFIDENTIAL) 문서({selectedDoc.docNo ?? "임시 저장"})는 정규직 + 사내망/VPN 접속에서만 제목·내용을 볼 수 있습니다. 서버가 내용을 가렸습니다.
                 </div>
               ) : (
                 <div>
                   <div className="card-header">
                     <div>
-                      <span className="badge badge-blue">{selectedDoc.docNo}</span>{" "}
+                      <span className="badge badge-blue">{selectedDoc.docNo ?? "임시 저장"}</span>{" "}
+                      {selectedDoc.urgent && <span className="badge badge-red">긴급</span>}{" "}
                       <span className={`badge ${selectedDoc.securityLevel === "CONFIDENTIAL" ? "badge-red" : "badge-slate"}`}>{selectedDoc.securityLevel}</span>
                       <h3 style={{ marginTop: 6 }}>{selectedDoc.title}</h3>
                     </div>
-                    <button className="btn btn-sm" onClick={handlePdfExport}>PDF 출력</button>
+                    {isTempBox && selectedDoc.status === "DRAFT" ? (
+                      <div style={{ display: "flex", gap: 6 }}>
+                        <button className="btn btn-sm btn-primary" onClick={() => continueDraft(selectedDoc)}>이어서 작성</button>
+                        <button className="btn btn-sm btn-danger" onClick={() => void removeDraft(selectedDoc)}>삭제</button>
+                      </div>
+                    ) : (
+                      <button className="btn btn-sm" onClick={handlePdfExport}>PDF 출력</button>
+                    )}
                   </div>
 
                   <div style={{ fontSize: 12.5, color: "#475569", marginBottom: 12 }}>
@@ -260,10 +312,10 @@ export const ApprovalPage: React.FC = () => {
                   </div>
                   {referenceSteps.length > 0 && (
                     <div style={{ fontSize: 12.5, color: "#475569", marginTop: 8 }}>
-                      참조:{" "}
+                      참조/열람:{" "}
                       {referenceSteps.map((s) => (
-                        <span key={s.approverId} className={`badge ${statusBadge(s.decisionStatus)}`} style={{ marginRight: 4 }}>
-                          {s.approverName} · {STATUS_LABEL[s.decisionStatus] ?? s.decisionStatus}
+                        <span key={`${s.stepType}-${s.approverId}`} className={`badge ${statusBadge(s.decisionStatus)}`} style={{ marginRight: 4 }}>
+                          {s.stepType === "VIEWER" ? "열람 " : ""}{s.approverName} · {STATUS_LABEL[s.decisionStatus] ?? s.decisionStatus}
                         </span>
                       ))}
                     </div>
@@ -312,7 +364,8 @@ export const ApprovalPage: React.FC = () => {
       {subTab === "draft" && (
         <form className="card" onSubmit={(e) => void handleDraftSubmit(e)} style={{ maxWidth: 760 }}>
           <div className="card-header">
-            <span className="card-title">새 결재 기안 작성 ({activeCompany} 법인)</span>
+            <span className="card-title">{editingDocId == null ? "새 결재 기안 작성" : "임시 저장 문서 이어서 작성"} ({activeCompany} 법인)</span>
+            {editingDocId != null && <button type="button" className="btn btn-sm" onClick={resetCompose}>새 문서로</button>}
           </div>
           <div className="form-grid">
             <div className="field">
@@ -338,9 +391,13 @@ export const ApprovalPage: React.FC = () => {
           </div>
           <div className="field">
             <label>기안 내용</label>
-            <textarea required value={draftContent} onChange={(e) => setDraftContent(e.target.value)} placeholder="품의 상세 내용을 입력하세요" />
+            <textarea value={draftContent} onChange={(e) => setDraftContent(e.target.value)} placeholder="품의 상세 내용을 입력하세요" />
           </div>
 
+          <label style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 10 }}>
+            <input type="checkbox" checked={urgent} onChange={(e) => setUrgent(e.target.checked)} />
+            긴급
+          </label>
           <div className="form-grid">
             <div className="field">
               <label>합의자 추가 (결재 후 순서대로 합의)</label>
@@ -351,7 +408,7 @@ export const ApprovalPage: React.FC = () => {
                     <input
                       type="checkbox"
                       checked={agreementIds.includes(p.userId)}
-                      disabled={referenceIds.includes(p.userId)}
+                      disabled={referenceIds.includes(p.userId) || viewerIds.includes(p.userId)}
                       onChange={() => toggle(agreementIds, setAgreementIds, p.userId)}
                     />
                     {participantLabel(p)}
@@ -370,8 +427,24 @@ export const ApprovalPage: React.FC = () => {
                     <input
                       type="checkbox"
                       checked={referenceIds.includes(p.userId)}
-                      disabled={agreementIds.includes(p.userId)}
+                      disabled={agreementIds.includes(p.userId) || viewerIds.includes(p.userId)}
                       onChange={() => toggle(referenceIds, setReferenceIds, p.userId)}
+                    />
+                    {participantLabel(p)}
+                  </label>
+                ))}
+              </div>
+            </div>
+            <div className="field">
+              <label>열람자 추가 (최종 승인 후 열람, 최대 10명)</label>
+              <div style={{ border: "1px solid #e2e8f0", borderRadius: 6, padding: 8, maxHeight: 160, overflowY: "auto" }}>
+                {participants.map((p) => (
+                  <label key={p.userId} style={{ display: "flex", gap: 6, fontSize: 12.5, fontWeight: 400 }}>
+                    <input
+                      type="checkbox"
+                      checked={viewerIds.includes(p.userId)}
+                      disabled={agreementIds.includes(p.userId) || referenceIds.includes(p.userId)}
+                      onChange={() => toggle(viewerIds, setViewerIds, p.userId)}
                     />
                     {participantLabel(p)}
                   </label>
@@ -382,7 +455,10 @@ export const ApprovalPage: React.FC = () => {
           <p style={{ fontSize: 12, color: "#64748b" }}>
             결재자는 양식과 조직도로 서버가 정합니다. 양식 결재자와 같은 사람은 합의·참조로 추가할 수 없습니다.
           </p>
-          <button type="submit" className="btn btn-primary">결재 상신</button>
+          <div style={{ display: "flex", gap: 8 }}>
+            <button type="button" className="btn" onClick={() => void saveDraftForm(true)}>임시 저장</button>
+            <button type="submit" className="btn btn-primary">결재 상신</button>
+          </div>
         </form>
       )}
 
