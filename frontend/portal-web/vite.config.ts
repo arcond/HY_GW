@@ -3,6 +3,8 @@ import react from "@vitejs/plugin-react";
 
 export default defineConfig({
   plugins: [react()],
+  // 8443 포털 아래(/gw/)로 빌드할 때만 GW_BASE_PATH=/gw/ (Dockerfile.frontend 빌드 인자)
+  base: process.env.GW_BASE_PATH || "/",
   server: {
     port: 5173,
     proxy: {

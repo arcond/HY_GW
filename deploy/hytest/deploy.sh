@@ -9,7 +9,11 @@ STAGE="$(cd "$(dirname "$0")" && pwd)"
 APP=/home/$OWNER/projects/hy-gw
 SECRETS=/home/$OWNER/projects/hy-gw-secrets
 PUBLIC_IP=192.168.7.200
-PUBLIC_URL="https://$PUBLIC_IP:9443"
+# 2단계: 8443 포털 아래 /gw/ 로 서비스한다. gw-web 은 루프백(127.0.0.1:9443)에만 열고 8443 입구 nginx(front/)가 앞에 선다.
+PUBLIC_URL="https://$PUBLIC_IP:8443/gw"
+BIND_ADDR=127.0.0.1:9443
+BASE_PATH=/gw/
+INTERNAL=https://127.0.0.1:9443
 as_owner() { sudo -u "$OWNER" -- "$@"; }
 compose() { docker compose -p hy-gw --env-file "$SECRETS/.env" -f "$APP/infra/docker-compose.yml" -f "$APP/deploy/hytest/docker-compose.hytest.yml" "$@"; }
 
@@ -32,12 +36,18 @@ if [ ! -f "$SECRETS/.env" ]; then
   as_owner bash -c 'umask 077; {
     for k in GW_DB_OWNER_PASSWORD GW_APP_DB_PASSWORD KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_CLIENT_SECRET GW_DEMO_USER_PASSWORD; do
       echo "$k=$(openssl rand -hex 24)"; done
-    echo "GW_PUBLIC_URL='"$PUBLIC_URL"'"
-    echo "GW_BIND_ADDR='"$PUBLIC_IP"':9443"
     echo "GW_TLS_DIR='"$SECRETS"'/tls"
   } > "'"$SECRETS"'/.env"'
   echo "새 .env 생성 (값은 출력하지 않음)"
 fi
+# 공개 주소·바인드·앱 경로는 매 배포 때 이 스크립트 값으로 맞춘다 (비밀값 줄은 건드리지 않음)
+set_env() {
+  if grep -q "^$1=" "$SECRETS/.env"; then sed -i "s#^$1=.*#$1=$2#" "$SECRETS/.env"; else echo "$1=$2" >> "$SECRETS/.env"; fi
+}
+set_env GW_PUBLIC_URL "$PUBLIC_URL"
+set_env GW_BIND_ADDR "$BIND_ADDR"
+set_env GW_BASE_PATH "$BASE_PATH"
+chown "$OWNER:$OWNER" "$SECRETS/.env"; chmod 600 "$SECRETS/.env"
 # TLS: 사설 CA 발급 + 매일 확인해 만료 30일 전 자동 갱신 (systemd 타이머)
 install -m 755 -o root -g root "$STAGE/tls-renew.sh" /usr/local/sbin/hy-gw-tls-renew
 cat > /etc/systemd/system/hy-gw-tls-renew.service <<'UNIT'
@@ -58,8 +68,28 @@ RandomizedDelaySec=30min
 [Install]
 WantedBy=timers.target
 UNIT
+# 일일 백업: DB(pg_dump -Fc) + 첨부 저장소, 14일 보관. 서버가 평일 낮에만 켜져 있어 12:40 KST, 꺼져 있었으면 켜진 뒤 보충 실행
+install -m 755 -o root -g root "$STAGE/db-backup.sh" /usr/local/sbin/hy-gw-db-backup
+cat > /etc/systemd/system/hy-gw-db-backup.service <<'UNIT'
+[Unit]
+Description=hy-gw 9443 daily DB and attachment backup
+Requires=docker.service
+After=docker.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hy-gw-db-backup
+UNIT
+cat > /etc/systemd/system/hy-gw-db-backup.timer <<'UNIT'
+[Unit]
+Description=Daily hy-gw 9443 backup
+[Timer]
+OnCalendar=*-*-* 12:40:00 Asia/Seoul
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl daemon-reload
-systemctl enable --now hy-gw-tls-renew.timer >/dev/null
+systemctl enable --now hy-gw-tls-renew.timer hy-gw-db-backup.timer >/dev/null
 /usr/local/sbin/hy-gw-tls-renew
 
 echo "== 4. 기존 DB 백업 (있으면)"
@@ -83,16 +113,19 @@ compose up -d --build --remove-orphans
 echo "== 7. 상태 확인"
 ok=""
 for _ in $(seq 1 60); do
-  oidc=$(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/auth/realms/global-groupware/.well-known/openid-configuration" || true)
-  health=$(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/bff/v1/health" || true)
+  oidc=$(curl -sk -o /dev/null -w '%{http_code}' "$INTERNAL/auth/realms/global-groupware/.well-known/openid-configuration" || true)
+  health=$(curl -sk -o /dev/null -w '%{http_code}' "$INTERNAL/bff/v1/health" || true)
   if [ "$oidc" = 200 ] && [ "$health" = 200 ]; then ok=1; break; fi
   sleep 5
 done
 compose ps --format 'table {{.Name}}\t{{.Status}}'
 [ -n "$ok" ] || { echo "상태 확인 실패 (oidc=$oidc health=$health). 로그: docker compose -p hy-gw logs --tail 100; 되돌리기: sudo bash $STAGE/rollback.sh" >&2; exit 1; }
-echo "첫 화면: $(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/")  비로그인 /bff/v1/me: $(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/bff/v1/me") (401 기대)"
-echo "관리 콘솔 차단: $(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/auth/admin/") (403 기대)"
+echo "첫 화면: $(curl -sk -o /dev/null -w '%{http_code}' "$INTERNAL/")  비로그인 /bff/v1/me: $(curl -sk -o /dev/null -w '%{http_code}' "$INTERNAL/bff/v1/me") (401 기대)"
+echo "관리 콘솔 차단: $(curl -sk -o /dev/null -w '%{http_code}' "$INTERNAL/auth/admin/") (403 기대)"
+echo "9443 외부 리스너: $(ss -ltn "( sport = :9443 )" | grep -c "$PUBLIC_IP:9443") (0 기대: 루프백만)"
 echo "8443 포털: $(curl -sk -o /dev/null -w '%{http_code}' "https://$PUBLIC_IP:8443/api/auth-status")  8000 리스너: $(ss -ltn '( sport = :8000 )' | grep -c LISTEN)"
-echo "인증서 검증(사설 CA): $(curl -s -o /dev/null -w '%{http_code}' --cacert "/home/$OWNER/projects/hy-gw-ca.crt" "$PUBLIC_URL/bff/v1/health") (200 기대)"
-systemctl list-timers hy-gw-tls-renew.timer --no-pager | sed -n 1,2p
+echo "8443 /gw 경유(점검 입구 8444, 사설 CA 검증): $(curl -s -o /dev/null -w '%{http_code}' --cacert "/home/$OWNER/projects/hy-gw-ca.crt" --connect-to "$PUBLIC_IP:8443:127.0.0.1:8444" "$PUBLIC_URL/bff/v1/health") (입구 전환 뒤 200)"
+systemctl list-timers hy-gw-tls-renew.timer hy-gw-db-backup.timer --no-pager | sed -n 1,3p
+echo "== 8. 백업 1회 실행 (일일 백업 동작 확인)"
+/usr/local/sbin/hy-gw-db-backup
 echo "완료: $PUBLIC_URL  (PC 신뢰 등록용 CA: /home/$OWNER/projects/hy-gw-ca.crt)"

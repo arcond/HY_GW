@@ -4,7 +4,9 @@ WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY . .
-RUN npm run build
+# 앱 경로: 9443 단독 "/" , 8443 포털 아래 "/gw/"
+ARG GW_BASE_PATH=/
+RUN GW_BASE_PATH="$GW_BASE_PATH" npm run build
 
 FROM nginx:1.27-alpine
 COPY --from=build /app/dist /usr/share/nginx/html
