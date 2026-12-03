@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# 그룹웨어(HY_GW) hytest 배포: sudo bash deploy.sh
+# - 8000·8443 포털과 hy-* systemd 유닛은 건드리지 않는다. docker compose 프로젝트 hy-gw 만 다룬다.
+# - 비밀값(.env)은 서버에서 처음 한 번 무작위로 만들고 출력하지 않는다.
+set -euo pipefail
+
+OWNER=hy0000
+STAGE="$(cd "$(dirname "$0")" && pwd)"
+APP=/home/$OWNER/projects/hy-gw
+SECRETS=/home/$OWNER/projects/hy-gw-secrets
+PUBLIC_IP=192.168.7.200
+PUBLIC_URL="https://$PUBLIC_IP:9443"
+as_owner() { sudo -u "$OWNER" -- "$@"; }
+compose() { docker compose -p hy-gw --env-file "$SECRETS/.env" -f "$APP/infra/docker-compose.yml" -f "$APP/deploy/hytest/docker-compose.hytest.yml" "$@"; }
+
+[ "$(id -u)" -eq 0 ] || { echo "sudo로 실행하세요." >&2; exit 1; }
+
+echo "== 1. 묶음 해시 확인"
+(cd "$STAGE" && sha256sum -c MANIFEST.sha256)
+
+echo "== 2. 충돌 확인 (9443 포트, gw-* 컨테이너 이름)"
+if ss -ltn "( sport = :9443 )" | grep -q LISTEN && [ -z "$(docker ps -q --filter name='^gw-web$')" ]; then
+  echo "9443을 다른 프로세스가 쓰고 있습니다. 중단합니다." >&2; exit 1
+fi
+foreign=$(docker ps -a --format '{{.Names}} {{.Label "com.docker.compose.project"}}' | awk '$1 ~ /^gw-/ && $2 != "hy-gw"')
+[ -z "$foreign" ] || { echo "hy-gw 밖의 gw-* 컨테이너가 있습니다: $foreign" >&2; exit 1; }
+
+echo "== 3. 비밀값·인증서 준비 ($SECRETS)"
+as_owner mkdir -p "$SECRETS/tls" "$SECRETS/backups"
+chmod 700 "$SECRETS"
+if [ ! -f "$SECRETS/.env" ]; then
+  as_owner bash -c 'umask 077; {
+    for k in GW_DB_OWNER_PASSWORD GW_APP_DB_PASSWORD KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_CLIENT_SECRET GW_DEMO_USER_PASSWORD; do
+      echo "$k=$(openssl rand -hex 24)"; done
+    echo "GW_PUBLIC_URL='"$PUBLIC_URL"'"
+    echo "GW_BIND_ADDR='"$PUBLIC_IP"':9443"
+    echo "GW_TLS_DIR='"$SECRETS"'/tls"
+  } > "'"$SECRETS"'/.env"'
+  echo "새 .env 생성 (값은 출력하지 않음)"
+fi
+crt="$SECRETS/tls/server.crt"
+if [ ! -f "$crt" ] || ! openssl x509 -in "$crt" -noout -checkend 604800 >/dev/null; then
+  # shortcut: 자체 서명 90일 인증서. 브라우저 경고가 나며, 사내 CA가 생기면 그 CA로 교체한다
+  as_owner bash -c 'umask 077; openssl req -x509 -newkey rsa:2048 -nodes -days 90 -subj "/CN='"$PUBLIC_IP"'" \
+    -addext "subjectAltName=IP:'"$PUBLIC_IP"'" -addext "basicConstraints=critical,CA:FALSE" -addext "extendedKeyUsage=serverAuth" \
+    -keyout "'"$SECRETS"'/tls/server.key" -out "'"$SECRETS"'/tls/server.crt" 2>/dev/null'
+  echo "새 TLS 인증서 생성: $(openssl x509 -in "$crt" -noout -enddate)"
+fi
+
+echo "== 4. 기존 DB 백업 (있으면)"
+if [ -d "$APP" ] && [ -n "$(compose ps -q postgres 2>/dev/null)" ]; then
+  ts=$(date -u +%Y%m%d-%H%M%S)
+  compose exec -T postgres pg_dump -U gw_owner -d groupware | gzip > "$SECRETS/backups/groupware-$ts.sql.gz"
+  chown "$OWNER:$OWNER" "$SECRETS/backups/groupware-$ts.sql.gz"
+  echo "백업: $SECRETS/backups/groupware-$ts.sql.gz"
+fi
+
+echo "== 5. 릴리스 교체 ($APP, 이전 본은 $APP.prev)"
+if [ -d "$APP" ]; then rm -rf "$APP.prev"; mv "$APP" "$APP.prev"; fi
+as_owner mkdir -p "$APP"
+as_owner tar -xzf "$STAGE/hy-gw.tar.gz" -C "$APP"
+as_owner mkdir -p "$APP/infra/keycloak-hytest"
+sed "s#http://localhost:5173#$PUBLIC_URL#g" "$APP/infra/keycloak/realm-groupware.json" | as_owner tee "$APP/infra/keycloak-hytest/realm-groupware.json" >/dev/null
+
+echo "== 6. 빌드·기동 (처음에는 이미지·의존성 내려받기로 수 분 걸림)"
+compose up -d --build --remove-orphans
+
+echo "== 7. 상태 확인"
+ok=""
+for _ in $(seq 1 60); do
+  oidc=$(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/auth/realms/global-groupware/.well-known/openid-configuration" || true)
+  health=$(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/bff/v1/health" || true)
+  if [ "$oidc" = 200 ] && [ "$health" = 200 ]; then ok=1; break; fi
+  sleep 5
+done
+compose ps --format 'table {{.Name}}\t{{.Status}}'
+[ -n "$ok" ] || { echo "상태 확인 실패 (oidc=$oidc health=$health). 로그: docker compose -p hy-gw logs --tail 100; 되돌리기: sudo bash $STAGE/rollback.sh" >&2; exit 1; }
+echo "첫 화면: $(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/")  비로그인 /bff/v1/me: $(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/bff/v1/me") (401 기대)"
+echo "관리 콘솔 차단: $(curl -sk -o /dev/null -w '%{http_code}' "$PUBLIC_URL/auth/admin/") (403 기대)"
+echo "8443 포털: $(curl -sk -o /dev/null -w '%{http_code}' "https://$PUBLIC_IP:8443/api/auth-status")  8000 리스너: $(ss -ltn '( sport = :8000 )' | grep -c LISTEN)"
+echo "완료: $PUBLIC_URL"
