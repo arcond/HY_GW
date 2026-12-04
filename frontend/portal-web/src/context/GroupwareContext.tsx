@@ -15,7 +15,31 @@ export interface ApprovalFormTemplate {
   minSecurityLevel: SecurityLevel;
   /** 양식 기본 결재선: 단계마다 역할(DEPT_HEAD 등) 또는 특정인(userId) */
   defaultSteps: TemplateStep[];
+  /** 양식 선택 창 트리 순서 (분류 sort_order) */
+  categorySort: number;
+  /** 보존연한(년), 없으면 null */
+  retentionYears: number | null;
+  /** 구조화 입력 항목. 비어 있으면 자유 양식(본문 입력) */
+  fields: FormFieldDef[];
+  /** 양식 아래 안내문 */
+  notes: string[];
 }
+
+/** 구조화 양식 항목 정의 (서버 schema_json.fields 와 같은 모양, 서버가 같은 규칙으로 다시 검증한다) */
+export interface FormFieldDef {
+  key: string;
+  label: string;
+  type: "text" | "textarea" | "select" | "dateRange";
+  required?: boolean;
+  options?: string[];
+  countDays?: boolean;
+  halfDayField?: string;
+  halfDayOptions?: string[];
+}
+export type FormFieldValues = Record<string, string | { from?: string; to?: string; days?: number }>;
+
+/** 서버가 정하는 양식 정보 (관리자 양식 추가 요청에는 없다) */
+type FormSchemaKeys = "categorySort" | "retentionYears" | "fields" | "notes";
 
 export type LineEntryType = "APPROVAL" | "AGREEMENT";
 export interface TemplateStep { type: LineEntryType; role?: string; userId?: string }
@@ -62,6 +86,10 @@ export interface ApprovalDocument {
   drafterName: string;
   title: string;
   content: string;
+  /** 구조화 양식 항목 값 (서버가 정규화, 기간에는 서버가 센 사용일수 days) */
+  fields: FormFieldValues;
+  /** 상신 때 남긴 기안의견 */
+  opinion: string;
   securityLevel: SecurityLevel;
   status: "DRAFT" | "IN_PROGRESS" | "APPROVED" | "REJECTED";
   currentStepOrder: number;
@@ -214,7 +242,7 @@ interface GroupwareContextValue {
   formatUtcToLocal: (utcIso: string) => string;
 
   forms: ApprovalFormTemplate[];
-  addApprovalForm: (f: Omit<ApprovalFormTemplate, "formId">) => Promise<void>;
+  addApprovalForm: (f: Omit<ApprovalFormTemplate, "formId" | FormSchemaKeys>) => Promise<void>;
   /** 관리자: 양식 이름·기본 결재선 등 수정. 서버가 거부하면 오류를 던진다 */
   updateApprovalForm: (formId: number, patch: Partial<Pick<ApprovalFormTemplate, "formName" | "workflowType" | "minSecurityLevel" | "defaultSteps">>) => Promise<void>;
   loadOrg: () => Promise<OrgTree>;
@@ -267,6 +295,10 @@ export interface DraftRequest {
   referenceUserIds: string[];
   viewerUserIds: string[];
   urgent: boolean;
+  /** 구조화 양식 항목 값 */
+  fields: FormFieldValues;
+  /** 상신 때 기안의견 (임시 저장에는 쓰지 않는다) */
+  opinion: string;
   /** true 면 임시 저장 (상신하지 않음) */
   saveAsDraft: boolean;
 }
@@ -331,10 +363,14 @@ const mapPostDetail = (p: Record<string, unknown>): BoardPost => {
 /** 서버 문서 행 → 화면 모델 */
 const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
   let contentText = "";
+  let fields: FormFieldValues = {};
+  let opinion = "";
   let draftLine: ApprovalDocument["draftLine"];
   try {
     const parsed = JSON.parse(String(d.payload_json || "{}"));
     contentText = parsed.content || "";
+    fields = parsed.fields && typeof parsed.fields === "object" ? parsed.fields : {};
+    opinion = typeof parsed.opinion === "string" ? parsed.opinion : "";
     const l = parsed.draftLine;
     if (l) {
       const ids = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
@@ -358,6 +394,8 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     drafterName: String(d.drafter_user_id),
     title: String(d.title),
     content: contentText,
+    fields,
+    opinion,
     securityLevel: String(d.security_level) as SecurityLevel,
     status: String(d.status) as ApprovalDocument["status"],
     currentStepOrder: Number(d.current_step_order),
@@ -380,6 +418,20 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
       decidedAtUtc: s.decided_at_utc ? String(s.decided_at_utc) : undefined,
     })),
   };
+};
+
+/** schema_json → 보존연한·구조화 항목·안내문 (옛 자유 양식의 문자열 fields 는 무시) */
+const parseSchema = (raw: unknown): Pick<ApprovalFormTemplate, "retentionYears" | "fields" | "notes"> => {
+  try {
+    const s = JSON.parse(String(raw || "{}"));
+    return {
+      retentionYears: typeof s.retentionYears === "number" ? s.retentionYears : null,
+      fields: Array.isArray(s.fields) ? s.fields.filter((f: unknown) => f && typeof f === "object") as FormFieldDef[] : [],
+      notes: Array.isArray(s.notes) ? s.notes.map(String) : [],
+    };
+  } catch {
+    return { retentionYears: null, fields: [], notes: [] };
+  }
 };
 
 const parseSteps = (raw: unknown): TemplateStep[] => {
@@ -483,11 +535,13 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         companyCode: String(r.company_code) as CompanyCode | "ALL",
         formCode: String(r.form_code),
         formName: String(r.form_name),
-        category: "공통",
+        category: String(r.category_name || "일반"),
         workflowType: (String(r.workflow_type) as "STANDARD" | "FAST_TRACK" | "CRITICAL") || "STANDARD",
         slaHours: 24,
         minSecurityLevel: (String(r.min_security_level) as SecurityLevel) || "INTERNAL",
         defaultSteps: parseSteps(r.default_steps_json),
+        categorySort: Number(r.category_sort ?? 99),
+        ...parseSchema(r.schema_json),
       })));
 
       setDocuments(docRows.map(mapDocument));
@@ -566,7 +620,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   };
 
-  const addApprovalForm = async (f: Omit<ApprovalFormTemplate, "formId">) => {
+  const addApprovalForm = async (f: Omit<ApprovalFormTemplate, "formId" | FormSchemaKeys>) => {
     await api("/admin/approval-forms", { method: "POST", body: JSON.stringify(f) });
     await refreshAll();
   };

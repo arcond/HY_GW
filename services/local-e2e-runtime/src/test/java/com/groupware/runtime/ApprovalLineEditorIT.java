@@ -453,4 +453,47 @@ class ApprovalLineEditorIT {
         assertThat(json(get("/bff/v1/approvals/my-lines").with(staffKr()), 200)).isEmpty();
         json(delete("/bff/v1/approvals/my-lines/" + lineId).with(csrf()).with(staffKr()), 404);
     }
+
+    /** 휴가신청서(구조화 양식): 분류·정의 제공, 필수 항목은 상신 때만, 사용일수는 서버 계산, 기안의견 저장 */
+    @Test @Order(10)
+    void structuredLeaveFormAndDrafterOpinion() throws Exception {
+        JsonNode forms = json(get("/bff/v1/approvals/forms").with(staffKr()), 200);
+        long leaveForm = formId(forms, "LEAVE_FORM");
+        for (JsonNode f : forms) {
+            if ("LEAVE_FORM".equals(f.get("form_code").asText())) {
+                assertThat(f.get("category_name").asText()).isEqualTo("근태");
+                assertThat(om.readTree(f.get("schema_json").asText()).get("retentionYears").asInt()).isEqualTo(10);
+            }
+            if ("LEAVE_REQ".equals(f.get("form_code").asText())) assertThat(f.get("form_name").asText()).isEqualTo("일반 기안");
+        }
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("formId", leaveForm);
+        body.put("title", "연차 신청");
+        body.put("line", List.of(e("APPROVAL", "admin.kr")));
+        // 임시 저장은 일부 항목만 있어도 된다
+        body.put("fields", Map.of("reason", "가족 행사"));
+        body.put("saveAsDraft", true);
+        json(postJson("/approvals/documents", body).with(staffKr()), 200);
+
+        // 상신은 필수 항목(휴가 종류·기간)이 없으면 400, 양식에 없는 항목도 400
+        body.put("saveAsDraft", false);
+        json(postJson("/approvals/documents", body).with(staffKr()), 400);
+        body.put("fields", Map.of("leaveType", "연차", "period", Map.of("from", "2026-12-04", "to", "2026-12-08"), "reason", "가족 행사", "salary", "1"));
+        json(postJson("/approvals/documents", body).with(staffKr()), 400);
+
+        body.put("fields", Map.of("leaveType", "연차", "period", Map.of("from", "2026-12-04", "to", "2026-12-08", "days", 9), "reason", "가족 행사"));
+        body.put("opinion", "급한 일정입니다.");
+        long docId = json(postJson("/approvals/documents", body).with(staffKr()), 200).get("docId").asLong();
+
+        JsonNode payload = om.readTree(myDoc(docId).get("payload_json").asText());
+        assertThat(payload.at("/fields/period/days").asDouble()).isEqualTo(3.0); // 금·월·화, 클라이언트 값 9 무시
+        assertThat(payload.at("/fields/leaveType").asText()).isEqualTo("연차");
+        assertThat(payload.get("opinion").asText()).isEqualTo("급한 일정입니다.");
+        try (Connection c = ownerConnection(); Statement st = c.createStatement();
+             var rs = st.executeQuery("SELECT comments FROM approval_histories WHERE action_type = 'SUBMIT' AND doc_id = " + docId)) {
+            assertThat(rs.next()).isTrue();
+            assertThat(rs.getString(1)).isEqualTo("급한 일정입니다.");
+        }
+    }
 }
