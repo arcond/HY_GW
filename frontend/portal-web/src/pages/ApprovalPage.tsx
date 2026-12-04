@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ApprovalBox, ApprovalDocument, ApprovalParticipant, ApprovalStep, SecurityLevel, useGroupware,
+  ApprovalBox, ApprovalDocument, ApprovalStep, OrgTree, SecurityLevel, useGroupware,
 } from "../context/GroupwareContext";
+import { ApprovalLineDialog, ApprovalLineValue, LINE_TYPE_LABEL, memberLabel } from "../components/ApprovalLineDialog";
 
 /** 문서함 탭 (운영 그룹웨어의 결재 대기·예정·기안·결재·참조 문서함 구성을 따른다) */
 const BOXES: { key: ApprovalBox; label: string }[] = [
@@ -31,7 +32,7 @@ export const ApprovalPage: React.FC = () => {
     activeCompany, internalNetwork, userId,
     forms, draftDocument, updateDraft, discardDraft, decideDocument, downloadApprovalPdf,
     uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment,
-    approvalCounts, loadApprovalBox, loadParticipants, markReferenceRead,
+    approvalCounts, loadApprovalBox, loadOrg, loadDefaultLine, markReferenceRead,
     signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
   } = useGroupware();
 
@@ -41,16 +42,18 @@ export const ApprovalPage: React.FC = () => {
   const [selectedDocId, setSelectedDocId] = useState<number | null>(null);
   const [decisionComment, setDecisionComment] = useState("");
 
-  // 기안 작성 폼 상태 (결재자는 서버가 계산, 기안자는 합의자·참조자만 추가)
+  // 기안 작성 폼 상태 (결재선은 양식 기본값에서 시작해 기안자가 결재 정보 창에서 바꾼다)
   const availableForms = forms.filter((f) => f.companyCode === "ALL" || f.companyCode === activeCompany);
   const [selectedFormId, setSelectedFormId] = useState<number>(availableForms[0]?.formId ?? 1);
   const [draftTitle, setDraftTitle] = useState("");
   const [draftContent, setDraftContent] = useState("");
   const [draftSec, setDraftSec] = useState<SecurityLevel>("INTERNAL");
-  const [participants, setParticipants] = useState<ApprovalParticipant[]>([]);
-  const [agreementIds, setAgreementIds] = useState<string[]>([]);
-  const [referenceIds, setReferenceIds] = useState<string[]>([]);
-  const [viewerIds, setViewerIds] = useState<string[]>([]);
+  const [org, setOrg] = useState<OrgTree | null>(null);
+  const EMPTY_LINE: ApprovalLineValue = { line: [], agreementMode: "SEQUENTIAL", referenceIds: [], viewerIds: [] };
+  const [lineValue, setLineValue] = useState<ApprovalLineValue>(EMPTY_LINE);
+  /** 지금 결재선이 어느 양식의 기본값에서 왔는지 (다른 양식을 고르면 그 양식 기본값으로 바꾼다) */
+  const [lineFormId, setLineFormId] = useState<number | null>(null);
+  const [lineDialogOpen, setLineDialogOpen] = useState(false);
   const [urgent, setUrgent] = useState(false);
   /** 임시 저장 문서를 이어서 작성 중이면 그 docId (저장·상신이 PUT 으로 간다) */
   const [editingDocId, setEditingDocId] = useState<number | null>(null);
@@ -73,8 +76,16 @@ export const ApprovalPage: React.FC = () => {
 
   useEffect(() => {
     if (subTab !== "draft") return;
-    loadParticipants().then(setParticipants).catch(() => setParticipants([]));
-  }, [subTab, activeCompany, loadParticipants]);
+    loadOrg().then(setOrg).catch(() => setOrg(null));
+  }, [subTab, activeCompany, loadOrg]);
+
+  useEffect(() => {
+    if (subTab !== "draft" || lineFormId === selectedFormId) return;
+    setLineFormId(selectedFormId);
+    loadDefaultLine(selectedFormId)
+      .then((line) => setLineValue((v) => ({ ...v, line })))
+      .catch(() => setLineValue((v) => ({ ...v, line: [] })));
+  }, [subTab, selectedFormId, lineFormId, loadDefaultLine]);
 
   const selectedDoc = boxDocs.find((d) => d.docId === selectedDocId) ?? boxDocs[0] ?? null;
   const orderedSteps = selectedDoc?.steps.filter((s) => s.stepType !== "REFERENCE" && s.stepType !== "VIEWER") ?? [];
@@ -88,16 +99,12 @@ export const ApprovalPage: React.FC = () => {
     if (selectedDoc && myUnreadReference) void markReferenceRead(selectedDoc.docId);
   }, [selectedDoc?.docId, myUnreadReference, markReferenceRead]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const toggle = (list: string[], set: (v: string[]) => void, id: string) =>
-    set(list.includes(id) ? list.filter((x) => x !== id) : [...list, id]);
-
   const resetCompose = () => {
     setEditingDocId(null);
     setDraftTitle("");
     setDraftContent("");
-    setAgreementIds([]);
-    setReferenceIds([]);
-    setViewerIds([]);
+    setLineValue(EMPTY_LINE);
+    setLineFormId(null);
     setUrgent(false);
     setPendingFiles([]);
     setExistingFiles([]);
@@ -114,15 +121,17 @@ export const ApprovalPage: React.FC = () => {
     const form = availableForms.find((f) => f.formId === selectedFormId) ?? availableForms[0];
     if (!draftTitle.trim() || !form) { alert("제목을 입력하세요."); return; }
     if (!saveAsDraft && !draftContent.trim()) { alert("기안 내용을 입력하세요."); return; }
+    if (lineValue.line.length === 0) { alert("결재선을 지정하세요."); return; }
     const req = {
       formId: form.formId,
       title: draftTitle,
       content: draftContent,
       securityLevel: draftSec,
       urgent,
-      agreementUserIds: agreementIds,
-      referenceUserIds: referenceIds,
-      viewerUserIds: viewerIds,
+      line: lineValue.line,
+      agreementMode: lineValue.agreementMode,
+      referenceUserIds: lineValue.referenceIds,
+      viewerUserIds: lineValue.viewerIds,
       saveAsDraft,
     };
     const send = (r: typeof req) => (editingDocId == null ? draftDocument(r) : updateDraft(editingDocId, r));
@@ -157,9 +166,14 @@ export const ApprovalPage: React.FC = () => {
     setDraftContent(d.content);
     setDraftSec(d.securityLevel);
     setUrgent(d.urgent);
-    setAgreementIds(d.draftLine?.agreementUserIds ?? []);
-    setReferenceIds(d.draftLine?.referenceUserIds ?? []);
-    setViewerIds(d.draftLine?.viewerUserIds ?? []);
+    // 결재선이 저장돼 있으면 그대로, 옛 임시 저장본(합의자만 저장)이면 양식 기본값을 다시 불러온다
+    setLineValue({
+      line: d.draftLine?.line ?? [],
+      agreementMode: d.draftLine?.agreementMode ?? "SEQUENTIAL",
+      referenceIds: d.draftLine?.referenceUserIds ?? [],
+      viewerIds: d.draftLine?.viewerUserIds ?? [],
+    });
+    setLineFormId(d.draftLine?.line ? d.formId : null);
     setEditingDocId(d.docId);
     setExistingFiles(d.attachments);
     setPendingFiles([]);
@@ -223,7 +237,6 @@ export const ApprovalPage: React.FC = () => {
       : key === "REFERENCE" ? approvalCounts.referenceUnread
       : key === "TEMP" ? approvalCounts.temp : 0;
 
-  const participantLabel = (p: ApprovalParticipant) => `${p.fullName} (${p.userId}) · ${p.deptName}`;
 
   return (
     <div>
@@ -460,62 +473,29 @@ export const ApprovalPage: React.FC = () => {
             <input type="checkbox" checked={urgent} onChange={(e) => setUrgent(e.target.checked)} />
             긴급
           </label>
-          <div className="form-grid">
-            <div className="field">
-              <label>합의자 추가 (결재 후 순서대로 합의)</label>
-              <div style={{ border: "1px solid #e2e8f0", borderRadius: 6, padding: 8, maxHeight: 160, overflowY: "auto" }}>
-                {participants.length === 0 && <span style={{ color: "#64748b", fontSize: 12 }}>선택할 수 있는 사용자가 없습니다.</span>}
-                {participants.map((p) => (
-                  <label key={p.userId} style={{ display: "flex", gap: 6, fontSize: 12.5, fontWeight: 400 }}>
-                    <input
-                      type="checkbox"
-                      checked={agreementIds.includes(p.userId)}
-                      disabled={referenceIds.includes(p.userId) || viewerIds.includes(p.userId)}
-                      onChange={() => toggle(agreementIds, setAgreementIds, p.userId)}
-                    />
-                    {participantLabel(p)}
-                  </label>
-                ))}
+          <div className="field">
+            <label>결재 정보</label>
+            <div style={{ border: "1px solid #e2e8f0", borderRadius: 6, padding: 10, fontSize: 12.5 }}>
+              <div>
+                <b>결재선{lineValue.agreementMode === "PARALLEL" ? " (병렬 합의)" : ""}:</b>{" "}
+                {lineValue.line.length === 0 ? "없음" : lineValue.line.map((e, i) => `${i + 1}.${LINE_TYPE_LABEL[e.type]} ${memberLabel(org, e.userId)}`).join(" → ")}
               </div>
-              {agreementIds.length > 0 && (
-                <div style={{ fontSize: 12, color: "#475569", marginTop: 4 }}>합의 순서: {agreementIds.join(" → ")}</div>
-              )}
-            </div>
-            <div className="field">
-              <label>참조자 추가 (열람만, 결재 권한 없음)</label>
-              <div style={{ border: "1px solid #e2e8f0", borderRadius: 6, padding: 8, maxHeight: 160, overflowY: "auto" }}>
-                {participants.map((p) => (
-                  <label key={p.userId} style={{ display: "flex", gap: 6, fontSize: 12.5, fontWeight: 400 }}>
-                    <input
-                      type="checkbox"
-                      checked={referenceIds.includes(p.userId)}
-                      disabled={agreementIds.includes(p.userId) || viewerIds.includes(p.userId)}
-                      onChange={() => toggle(referenceIds, setReferenceIds, p.userId)}
-                    />
-                    {participantLabel(p)}
-                  </label>
-                ))}
-              </div>
-            </div>
-            <div className="field">
-              <label>열람자 추가 (최종 승인 후 열람, 최대 10명)</label>
-              <div style={{ border: "1px solid #e2e8f0", borderRadius: 6, padding: 8, maxHeight: 160, overflowY: "auto" }}>
-                {participants.map((p) => (
-                  <label key={p.userId} style={{ display: "flex", gap: 6, fontSize: 12.5, fontWeight: 400 }}>
-                    <input
-                      type="checkbox"
-                      checked={viewerIds.includes(p.userId)}
-                      disabled={agreementIds.includes(p.userId) || referenceIds.includes(p.userId)}
-                      onChange={() => toggle(viewerIds, setViewerIds, p.userId)}
-                    />
-                    {participantLabel(p)}
-                  </label>
-                ))}
-              </div>
+              <div><b>참조자:</b> {lineValue.referenceIds.map((id) => memberLabel(org, id)).join(", ") || "없음"}</div>
+              <div><b>열람자:</b> {lineValue.viewerIds.map((id) => memberLabel(org, id)).join(", ") || "없음"}</div>
+              <button type="button" className="btn btn-sm" style={{ marginTop: 6 }} onClick={() => setLineDialogOpen(true)}>결재선·참조·열람 지정</button>
             </div>
           </div>
+          {lineDialogOpen && (
+            <ApprovalLineDialog
+              org={org}
+              formId={selectedFormId}
+              value={lineValue}
+              onApply={(v) => { setLineValue(v); setLineDialogOpen(false); }}
+              onClose={() => setLineDialogOpen(false)}
+            />
+          )}
           <p style={{ fontSize: 12, color: "#64748b" }}>
-            결재자는 양식과 조직도로 서버가 정합니다. 양식 결재자와 같은 사람은 합의·참조로 추가할 수 없습니다.
+            결재선은 양식 기본값에서 시작하며 자유롭게 바꿀 수 있습니다. 상신할 때 서버가 재직 여부와 순서 규칙(마지막은 결재)을 다시 확인합니다.
           </p>
           <div style={{ display: "flex", gap: 8 }}>
             <button type="button" className="btn" onClick={() => void saveDraftForm(true)}>임시 저장</button>

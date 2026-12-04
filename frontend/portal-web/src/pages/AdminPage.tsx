@@ -1,9 +1,57 @@
-import React, { useState } from "react";
-import { CompanyCode, SecurityLevel, useGroupware } from "../context/GroupwareContext";
+import React, { useEffect, useState } from "react";
+import { CompanyCode, LineEntryType, OrgTree, SecurityLevel, TemplateStep, useGroupware } from "../context/GroupwareContext";
+import { memberLabel } from "../components/ApprovalLineDialog";
+
+const ROLE_LABEL: Record<string, string> = { DEPT_HEAD: "기안자 부서장", ENTITY_HEAD: "법인장" };
+const DEFAULT_STEPS: TemplateStep[] = [{ type: "APPROVAL", role: "DEPT_HEAD" }, { type: "APPROVAL", role: "ENTITY_HEAD" }];
+
+/** 양식 기본 결재선 편집: 단계마다 결재/합의 + 역할 또는 특정인. 특정인은 법인 양식에서만 (ALL 양식은 법인마다 사람이 달라서) */
+const TemplateStepsEditor: React.FC<{ steps: TemplateStep[]; onChange: (s: TemplateStep[]) => void; allowPerson: boolean; org: OrgTree | null }> =
+  ({ steps, onChange, allowPerson, org }) => {
+    const set = (i: number, st: TemplateStep) => onChange(steps.map((x, j) => (j === i ? st : x)));
+    const people = (org?.members ?? []).filter((m, i, arr) => arr.findIndex((x) => x.userId === m.userId) === i);
+    return (
+      <div>
+        {steps.map((st, i) => (
+          <div key={i} style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 4 }}>
+            <span style={{ width: 18 }}>{i + 1}</span>
+            <select value={st.type} aria-label="결재 유형" onChange={(e) => set(i, { ...st, type: e.target.value as LineEntryType })}>
+              <option value="APPROVAL">결재</option>
+              <option value="AGREEMENT">합의</option>
+            </select>
+            <select value={st.userId !== undefined ? "USER" : "ROLE"} aria-label="지정 방식"
+              onChange={(e) => set(i, e.target.value === "USER" ? { type: st.type, userId: people[0]?.userId ?? "" } : { type: st.type, role: "DEPT_HEAD" })}>
+              <option value="ROLE">역할</option>
+              {allowPerson && <option value="USER">특정인</option>}
+            </select>
+            {st.userId !== undefined ? (
+              <select value={st.userId} aria-label="결재자" onChange={(e) => set(i, { type: st.type, userId: e.target.value })}>
+                {people.map((m) => <option key={m.userId} value={m.userId}>{memberLabel(org, m.userId)} ({m.userId})</option>)}
+              </select>
+            ) : (
+              <select value={st.role} aria-label="역할" onChange={(e) => set(i, { type: st.type, role: e.target.value })}>
+                {Object.entries(ROLE_LABEL).map(([k, label]) => <option key={k} value={k}>{label}</option>)}
+                {st.role && !ROLE_LABEL[st.role] && <option value={st.role}>{st.role}</option>}
+              </select>
+            )}
+            <button type="button" className="btn btn-sm" aria-label="삭제" disabled={steps.length <= 1}
+              onClick={() => onChange(steps.filter((_, j) => j !== i))}>✕</button>
+          </div>
+        ))}
+        <button type="button" className="btn btn-sm" disabled={steps.length >= 10}
+          onClick={() => onChange([...steps, { type: "APPROVAL", role: "DEPT_HEAD" }])}>+ 단계 추가</button>
+      </div>
+    );
+  };
 
 /** [관리자 전용 콘솔] — 전자결재 양식·워크플로우 규칙 동적 추가 & 신규 게시판 동적 추가 */
 export const AdminPage: React.FC = () => {
-  const { activeRole, forms, addApprovalForm, boards, addBoard } = useGroupware();
+  const { activeRole, forms, addApprovalForm, updateApprovalForm, loadOrg, activeCompany, boards, addBoard } = useGroupware();
+  const [org, setOrg] = useState<OrgTree | null>(null);
+  useEffect(() => { if (activeRole === "SYSTEM_ADMIN") loadOrg().then(setOrg).catch(() => setOrg(null)); }, [activeRole, activeCompany, loadOrg]);
+  const [fSteps, setFSteps] = useState<TemplateStep[]>(DEFAULT_STEPS);
+  /** 기본 결재선을 고치는 중인 기존 양식 */
+  const [editing, setEditing] = useState<{ formId: number; steps: TemplateStep[] } | null>(null);
 
   // 결재 양식 추가 폼
   const [fCompany, setFCompany] = useState<CompanyCode | "ALL">("ALL");
@@ -32,17 +80,34 @@ export const AdminPage: React.FC = () => {
     );
   }
 
-  const submitForm = (e: React.FormEvent) => {
+  const hasApproval = (steps: TemplateStep[]) => steps.some((st) => st.type === "APPROVAL");
+
+  const submitForm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fCode.trim() || !fName.trim()) return;
-    addApprovalForm({
-      companyCode: fCompany, formCode: fCode.toUpperCase(), formName: fName,
-      category: fCat, workflowType: fType, slaHours: fType === "FAST_TRACK" ? 12 : 24,
-      minSecurityLevel: fSec, defaultLineRoles: ["DEPT_HEAD", "ENTITY_HEAD"],
-    });
-    setFCode(""); setFName("");
+    const steps = fCompany === "ALL" ? fSteps.filter((st) => st.userId === undefined) : fSteps;
+    if (!hasApproval(steps)) { alert("기본 결재선에 결재 단계가 하나 이상 있어야 합니다."); return; }
+    try {
+      await addApprovalForm({
+        companyCode: fCompany, formCode: fCode.toUpperCase(), formName: fName,
+        category: fCat, workflowType: fType, slaHours: fType === "FAST_TRACK" ? 12 : 24,
+        minSecurityLevel: fSec, defaultSteps: steps,
+      });
+    } catch (err) { alert(`양식 추가가 거부되었습니다: ${err instanceof Error ? err.message : String(err)}`); return; }
+    setFCode(""); setFName(""); setFSteps(DEFAULT_STEPS);
     alert("새 전자결재 양식이 추가되었습니다. 전자결재 > 새 기안 작성에서 바로 사용할 수 있습니다.");
   };
+
+  const saveSteps = async () => {
+    if (!editing) return;
+    if (!hasApproval(editing.steps)) { alert("결재 단계가 하나 이상 있어야 합니다."); return; }
+    try { await updateApprovalForm(editing.formId, { defaultSteps: editing.steps }); setEditing(null); }
+    catch (err) { alert(`저장이 거부되었습니다: ${err instanceof Error ? err.message : String(err)}`); }
+  };
+
+  const stepsText = (steps: TemplateStep[]) => steps.map((st) =>
+    `${st.type === "AGREEMENT" ? "합의" : "결재"} ${st.userId !== undefined ? memberLabel(org, st.userId) : ROLE_LABEL[st.role ?? ""] ?? st.role}`).join(" → ");
+  const editingForm = editing ? forms.find((x) => x.formId === editing.formId) : undefined;
 
   const submitBoard = (e: React.FormEvent) => {
     e.preventDefault();
@@ -62,7 +127,7 @@ export const AdminPage: React.FC = () => {
     <div className="grid-2">
       <div className="card">
         <div className="card-header"><span className="card-title">전자결재 양식 · 워크플로우 동적 추가</span></div>
-        <form onSubmit={submitForm}>
+        <form onSubmit={(e) => void submitForm(e)}>
           <div className="form-grid">
             <div className="field">
               <label>적용 법인</label>
@@ -98,21 +163,40 @@ export const AdminPage: React.FC = () => {
               </select>
             </div>
           </div>
+          <div className="field">
+            <label>기본 결재선 (기안자가 상신할 때 자유롭게 바꿀 수 있음{fCompany === "ALL" ? ", 전사 공통 양식은 역할만" : ""})</label>
+            <TemplateStepsEditor steps={fSteps} onChange={setFSteps} allowPerson={fCompany !== "ALL"} org={org} />
+          </div>
           <button type="submit" className="btn btn-primary">결재 양식 추가</button>
         </form>
         <div style={{ marginTop: 18 }}>
           <strong style={{ fontSize: 12.5 }}>등록된 양식 ({forms.length})</strong>
           <table className="table" style={{ marginTop: 6 }}>
-            <thead><tr><th>법인</th><th>코드</th><th>양식명</th><th>유형</th></tr></thead>
+            <thead><tr><th>법인</th><th>코드</th><th>양식명</th><th>유형</th><th>기본 결재선</th></tr></thead>
             <tbody>
               {forms.map((f) => (
                 <tr key={f.formId}>
                   <td><span className="badge badge-slate">{f.companyCode}</span></td>
                   <td>{f.formCode}</td><td>{f.formName}</td><td>{f.workflowType}</td>
+                  <td style={{ fontSize: 12 }}>
+                    {stepsText(f.defaultSteps)}{" "}
+                    <button type="button" className="btn btn-sm" onClick={() => setEditing({ formId: f.formId, steps: f.defaultSteps })}>편집</button>
+                  </td>
                 </tr>
               ))}
             </tbody>
           </table>
+          {editing && (
+            <div className="card" style={{ marginTop: 10 }}>
+              <strong style={{ fontSize: 12.5 }}>{editingForm?.formName} 기본 결재선</strong>
+              <TemplateStepsEditor steps={editing.steps} onChange={(steps) => setEditing({ ...editing, steps })}
+                allowPerson={editingForm?.companyCode !== "ALL"} org={org} />
+              <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => void saveSteps()}>저장</button>
+                <button type="button" className="btn btn-sm" onClick={() => setEditing(null)}>취소</button>
+              </div>
+            </div>
+          )}
         </div>
       </div>
 

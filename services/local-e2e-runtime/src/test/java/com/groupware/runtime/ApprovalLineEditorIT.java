@@ -1,0 +1,456 @@
+package com.groupware.runtime;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeAll;
+import org.junit.jupiter.api.MethodOrderer;
+import org.junit.jupiter.api.Order;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.TestMethodOrder;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.test.context.DynamicPropertyRegistry;
+import org.springframework.test.context.DynamicPropertySource;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.test.web.servlet.request.RequestPostProcessor;
+import org.testcontainers.containers.PostgreSQLContainer;
+import org.testcontainers.junit.jupiter.Container;
+import org.testcontainers.junit.jupiter.Testcontainers;
+import org.testcontainers.utility.MountableFile;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.sql.Connection;
+import java.sql.DriverManager;
+import java.sql.SQLException;
+import java.sql.Statement;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Stream;
+
+import static org.assertj.core.api.Assertions.assertThat;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.csrf;
+import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.oauth2Login;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+/**
+ * [결재선 편집 통합 테스트] 기안자가 보낸 편집 결재선(line, agreementMode), 병렬 합의, 양식 기본 결재선 관리, 나의 결재선.
+ * 컨테이너 구성은 SecurityRegressionIT 와 같다. KR 시드 사용자가 3명뿐이라 합성 사용자(kr.a1, kr.a2, kr.g1)를 추가한다.
+ *
+ * 실행: ./gradlew :services:local-e2e-runtime:test  (Docker 필요)
+ */
+@Testcontainers
+@SpringBootTest
+@AutoConfigureMockMvc
+@TestMethodOrder(MethodOrderer.OrderAnnotation.class)
+class ApprovalLineEditorIT {
+
+    /** 테스트 전용 값 (실제 비밀번호 아님) */
+    private static final String APP_DB_PASSWORD = "gw_app_test_only";
+
+    @Container
+    static final PostgreSQLContainer<?> POSTGRES = initScripts(new PostgreSQLContainer<>("postgres:16-alpine")
+        .withDatabaseName("groupware")
+        .withEnv("GW_APP_DB_PASSWORD", APP_DB_PASSWORD)
+        .withEnv("TZ", "UTC"));
+
+    private static PostgreSQLContainer<?> initScripts(PostgreSQLContainer<?> c) {
+        Path dir = Path.of("../../infra/db").toAbsolutePath().normalize();
+        try (Stream<Path> files = Files.list(dir)) {
+            files.filter(f -> f.toString().endsWith(".sql") || f.toString().endsWith(".sh"))
+                .forEach(f -> c.withCopyFileToContainer(MountableFile.forHostPath(f, 0755),
+                    "/docker-entrypoint-initdb.d/" + f.getFileName()));
+        } catch (Exception e) {
+            throw new IllegalStateException("infra/db 초기화 스크립트를 찾을 수 없습니다: " + dir, e);
+        }
+        return c;
+    }
+
+    @DynamicPropertySource
+    static void props(DynamicPropertyRegistry r) {
+        r.add("spring.datasource.url", POSTGRES::getJdbcUrl);
+        r.add("spring.datasource.username", () -> "gw_app");
+        r.add("spring.datasource.password", () -> APP_DB_PASSWORD);
+        r.add("spring.security.oauth2.client.registration.keycloak.client-secret", () -> "test-only");
+        r.add("spring.mail.host", () -> "127.0.0.1");
+        r.add("spring.mail.port", () -> "9");
+        r.add("groupware.mailpit.api-url", () -> "http://127.0.0.1:9/api/v1");
+        r.add("groupware.security.internal-networks", () -> "10.0.0.0/8");
+        Path boardFiles;
+        try {
+            boardFiles = Files.createTempDirectory("gw-board-files-it");
+        } catch (java.io.IOException e) {
+            throw new IllegalStateException(e);
+        }
+        r.add("groupware.storage.board-files-root", boardFiles::toString);
+    }
+
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper om;
+
+    /** 합성 KR 사용자: 결재선 편집 테스트용 (실제 사람 아님) */
+    @BeforeAll
+    static void seedSyntheticUsers() throws SQLException {
+        try (Connection c = ownerConnection(); Statement st = c.createStatement()) {
+            for (String id : List.of("kr.a1", "kr.a2", "kr.g1")) {
+                st.executeUpdate("INSERT INTO erp_users (user_id, erp_emp_no, primary_company, full_name, work_email, employment_type, account_status) " +
+                    "VALUES ('" + id + "', 'ERP-SYN-" + id + "', 'KR', 'Synthetic " + id + "', '" + id + "@company.local', 'REGULAR', 'ACTIVE') " +
+                    "ON CONFLICT DO NOTHING");
+                st.executeUpdate("INSERT INTO user_dept_assignments (user_id, company_code, dept_id, position_role, is_primary, valid_from_utc) " +
+                    "VALUES ('" + id + "', 'KR', 'DEPT-KR-IT', 'EMPLOYEE', TRUE, NOW() - INTERVAL '1 day') ON CONFLICT DO NOTHING");
+            }
+            // 양식 기본 결재선 관리 테스트 전용 KR 양식 (시드 양식은 건드리지 않는다)
+            st.executeUpdate("INSERT INTO approval_form_templates (category_id, company_code, form_code, form_name, workflow_type, schema_json, default_steps_json, min_security_level, created_by) " +
+                "VALUES (1, 'KR', 'KR_TPL_TEST', '기본 결재선 테스트', 'STANDARD', '{\"fields\":[\"title\",\"content\"]}', '[{\"role\":\"DEPT_HEAD\"}]', 'INTERNAL', 'SYSTEM') ON CONFLICT DO NOTHING");
+        }
+    }
+
+    // ---------------------------------------------------------------- 헬퍼
+
+    private static RequestPostProcessor user(String userId, String... idpRoles) {
+        return oauth2Login().attributes(a -> {
+            a.put("sub", userId);
+            a.put("preferred_username", userId);
+            a.put("roles", List.of(idpRoles));
+        });
+    }
+
+    private static RequestPostProcessor internal(RequestPostProcessor login) {
+        return req -> {
+            req.setRemoteAddr("10.1.2.3");
+            return login.postProcessRequest(req);
+        };
+    }
+
+    private static RequestPostProcessor staffKr() { return user("staff.kr", "EMPLOYEE"); }
+    private static RequestPostProcessor ceoKr() { return user("ceo.kr", "EMPLOYEE"); }
+    private static RequestPostProcessor adminKr() { return user("admin.kr", "EMPLOYEE", "SYSTEM_ADMIN"); }
+    private static RequestPostProcessor a1() { return user("kr.a1", "EMPLOYEE"); }
+    private static RequestPostProcessor a2() { return user("kr.a2", "EMPLOYEE"); }
+
+    private MockHttpServletRequestBuilder postJson(String path, Object body) throws Exception {
+        return post("/bff/v1" + path).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(om.writeValueAsString(body));
+    }
+
+    private MockHttpServletRequestBuilder putJson(String path, Object body) throws Exception {
+        return put("/bff/v1" + path).with(csrf()).contentType(MediaType.APPLICATION_JSON).content(om.writeValueAsString(body));
+    }
+
+    private JsonNode json(MockHttpServletRequestBuilder req, int expectedStatus) throws Exception {
+        String body = mvc.perform(req).andExpect(status().is(expectedStatus)).andReturn().getResponse().getContentAsString();
+        return body.isBlank() ? om.nullNode() : om.readTree(body);
+    }
+
+    private JsonNode box(String box, RequestPostProcessor who) throws Exception {
+        return json(get("/bff/v1/approvals/documents").param("box", box).with(who), 200);
+    }
+
+    private JsonNode decide(long docId, String type, RequestPostProcessor who, int expected) throws Exception {
+        return json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", type)).with(internal(who)), expected);
+    }
+
+    private static Map<String, String> e(String type, String userId) {
+        return Map.of("type", type, "userId", userId);
+    }
+
+    private long leaveId() throws Exception {
+        return formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+    }
+
+    /** staff.kr 가 LEAVE_REQ 를 편집 결재선으로 상신하고 docId 를 반환 */
+    private long submit(List<Map<String, String>> line, String mode) throws Exception {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("formId", leaveId());
+        body.put("title", "line-doc");
+        body.put("line", line);
+        if (mode != null) body.put("agreementMode", mode);
+        return json(postJson("/approvals/documents", body).with(staffKr()), 200).get("docId").asLong();
+    }
+
+    private int submitStatus(Map<String, Object> extra) throws Exception {
+        Map<String, Object> body = new LinkedHashMap<>(extra);
+        body.put("formId", leaveId());
+        body.put("title", "bad-line");
+        return mvc.perform(postJson("/approvals/documents", body).with(staffKr())).andReturn().getResponse().getStatus();
+    }
+
+    private JsonNode myDoc(long docId) throws Exception {
+        return findDoc(box("DRAFTED", staffKr()), docId);
+    }
+
+    private static boolean contains(JsonNode docs, long docId) {
+        for (JsonNode d : docs) if (d.get("doc_id").asLong() == docId) return true;
+        return false;
+    }
+
+    private static Connection ownerConnection() throws SQLException {
+        return DriverManager.getConnection(POSTGRES.getJdbcUrl(), POSTGRES.getUsername(), POSTGRES.getPassword());
+    }
+
+    private static long formId(JsonNode forms, String code) {
+        for (JsonNode f : forms) if (code.equals(f.get("form_code").asText())) return f.get("form_id").asLong();
+        throw new AssertionError("양식 없음: " + code);
+    }
+
+    private static JsonNode findDoc(JsonNode docs, long docId) {
+        for (JsonNode d : docs) if (d.get("doc_id").asLong() == docId) return d;
+        throw new AssertionError("문서 없음: " + docId);
+    }
+
+    // ---------------------------------------------------------------- 1. 순차 혼합 결재선
+
+    @Test @Order(1)
+    void 편집_결재선은_결재_합의_결재_순서대로_저장되고_순서대로_완료된다() throws Exception {
+        long docId = submit(List.of(e("APPROVAL", "admin.kr"), e("AGREEMENT", "kr.a1"), e("APPROVAL", "ceo.kr")), null);
+        JsonNode steps = myDoc(docId).get("steps");
+        assertThat(steps).hasSize(3);
+        String[] users = {"admin.kr", "kr.a1", "ceo.kr"};
+        String[] types = {"APPROVAL", "AGREEMENT", "APPROVAL"};
+        for (int i = 0; i < 3; i++) {
+            assertThat(steps.get(i).get("step_order").asInt()).isEqualTo(i + 1);
+            assertThat(steps.get(i).get("approver_user_id").asText()).isEqualTo(users[i]);
+            assertThat(steps.get(i).get("step_type").asText()).isEqualTo(types[i]);
+        }
+
+        // 순서가 아닌 사람은 처리 불가
+        decide(docId, "APPROVE", ceoKr(), 403);
+        decide(docId, "APPROVE", a1(), 403);
+
+        decide(docId, "APPROVE", adminKr(), 200);
+        decide(docId, "APPROVE", ceoKr(), 403);
+        assertThat(decide(docId, "APPROVE", a1(), 200).get("stepStatus").asText()).isEqualTo("AGREED");
+        assertThat(decide(docId, "APPROVE", ceoKr(), 200).get("status").asText()).isEqualTo("APPROVED");
+        assertThat(myDoc(docId).get("status").asText()).isEqualTo("APPROVED");
+    }
+
+    // ---------------------------------------------------------------- 2. 병렬 합의
+
+    @Test @Order(2)
+    void 병렬_합의는_같은_단계번호로_동시에_진행되고_모두_합의해야_넘어간다() throws Exception {
+        long docId = submit(List.of(e("AGREEMENT", "kr.a1"), e("AGREEMENT", "kr.a2"), e("APPROVAL", "admin.kr")), "PARALLEL");
+        JsonNode steps = myDoc(docId).get("steps");
+        assertThat(steps.get(0).get("step_order").asInt()).isEqualTo(1);
+        assertThat(steps.get(1).get("step_order").asInt()).isEqualTo(1);
+        assertThat(steps.get(2).get("step_order").asInt()).isEqualTo(2);
+
+        assertThat(contains(box("TODO", a1()), docId)).isTrue();
+        assertThat(contains(box("TODO", a2()), docId)).isTrue();
+        assertThat(contains(box("TODO", adminKr()), docId)).isFalse();
+        // 뒤 단계 결재자는 아직 처리 불가
+        decide(docId, "APPROVE", adminKr(), 403);
+
+        decide(docId, "APPROVE", a1(), 200);
+        assertThat(myDoc(docId).get("current_step_order").asInt()).isEqualTo(1);
+        assertThat(contains(box("TODO", a1()), docId)).isFalse();
+        assertThat(contains(box("TODO", a2()), docId)).isTrue();
+        // 이미 합의한 사람은 다시 처리할 수 없다
+        decide(docId, "APPROVE", a1(), 403);
+
+        decide(docId, "APPROVE", a2(), 200);
+        assertThat(myDoc(docId).get("current_step_order").asInt()).isEqualTo(2);
+        assertThat(contains(box("TODO", adminKr()), docId)).isTrue();
+
+        assertThat(decide(docId, "APPROVE", adminKr(), 200).get("status").asText()).isEqualTo("APPROVED");
+
+        // 병렬 합의자 한 명이 반대하면 문서는 반려
+        long rejected = submit(List.of(e("AGREEMENT", "kr.a1"), e("AGREEMENT", "kr.a2"), e("APPROVAL", "admin.kr")), "PARALLEL");
+        assertThat(decide(rejected, "REJECT", a2(), 200).get("stepStatus").asText()).isEqualTo("DISAGREED");
+        assertThat(myDoc(rejected).get("status").asText()).isEqualTo("REJECTED");
+        decide(rejected, "APPROVE", a1(), 409);
+    }
+
+    // ---------------------------------------------------------------- 3. 전결 제한
+
+    @Test @Order(3)
+    void 합의가_남아_있으면_전결할_수_없다() throws Exception {
+        // 뒤에 합의가 남은 결재자의 전결은 거부 (LEAVE_REQ 는 CRITICAL 이 아니므로 다른 규칙으로 막히지 않는다)
+        long docId = submit(List.of(e("APPROVAL", "admin.kr"), e("AGREEMENT", "kr.a1"), e("APPROVAL", "ceo.kr")), null);
+        decide(docId, "ARBITRARY", adminKr(), 403);
+        assertThat(myDoc(docId).get("status").asText()).isEqualTo("IN_PROGRESS");
+
+        // 병렬 합의 단계에서 합의자의 전결은 거부 (합의 단계는 전결 불가)
+        long parallel = submit(List.of(e("AGREEMENT", "kr.a1"), e("AGREEMENT", "kr.a2"), e("APPROVAL", "admin.kr")), "PARALLEL");
+        decide(parallel, "ARBITRARY", a1(), 400);
+        assertThat(myDoc(parallel).get("status").asText()).isEqualTo("IN_PROGRESS");
+
+        // 남은 합의가 없고 지정 결재자 본인이면 전결 가능
+        long plain = submit(List.of(e("APPROVAL", "admin.kr")), null);
+        assertThat(decide(plain, "ARBITRARY", adminKr(), 200).get("status").asText()).isEqualTo("APPROVED");
+    }
+
+    // ---------------------------------------------------------------- 4. 검증
+
+    @Test @Order(4)
+    void 잘못된_편집_결재선은_거부된다() throws Exception {
+        assertThat(submitStatus(Map.of("line", List.of()))).isEqualTo(400);
+        assertThat(submitStatus(Map.of("line", List.of(e("APPROVAL", "admin.kr"), e("AGREEMENT", "kr.a1"))))).isEqualTo(400);
+        assertThat(submitStatus(Map.of("line", List.of(e("APPROVAL", "staff.kr"))))).isEqualTo(400);
+        assertThat(submitStatus(Map.of("line", List.of(e("APPROVAL", "admin.kr"), e("AGREEMENT", "admin.kr"), e("APPROVAL", "ceo.kr"))))).isEqualTo(400);
+        assertThat(submitStatus(Map.of("line", List.of(e("APPROVAL", "staff.vn"))))).isEqualTo(422);
+        assertThat(submitStatus(Map.of("line", List.of(e("BOSS", "admin.kr"))))).isEqualTo(400);
+        assertThat(submitStatus(Map.of("line", List.of(e("APPROVAL", "admin.kr")), "referenceUserIds", List.of("admin.kr")))).isEqualTo(400);
+        assertThat(submitStatus(Map.of("line", List.of(e("APPROVAL", "admin.kr")), "agreementMode", "X"))).isEqualTo(400);
+        // 형식 오류: 문자열이 아닌 목록
+        assertThat(submitStatus(Map.of("line", "admin.kr"))).isEqualTo(400);
+    }
+
+    // ---------------------------------------------------------------- 5. 기존 요청 호환
+
+    @Test @Order(5)
+    void line_없는_기존_요청은_양식_결재선에_추가_합의를_붙인다() throws Exception {
+        long docId = json(postJson("/approvals/documents", Map.of("formId", leaveId(), "title", "legacy",
+            "agreementUserIds", List.of("kr.a1"))).with(staffKr()), 200).get("docId").asLong();
+        JsonNode steps = myDoc(docId).get("steps");
+        assertThat(steps).hasSize(2);
+        assertThat(steps.get(0).get("approver_user_id").asText()).isEqualTo("admin.kr");
+        assertThat(steps.get(1).get("step_type").asText()).isEqualTo("AGREEMENT");
+        assertThat(steps.get(1).get("approver_user_id").asText()).isEqualTo("kr.a1");
+    }
+
+    // ---------------------------------------------------------------- 6. 임시 저장
+
+    @Test @Order(6)
+    void 임시저장에_편집_결재선과_합의방식이_남고_이어서_상신된다() throws Exception {
+        List<Map<String, String>> line = List.of(e("AGREEMENT", "kr.a1"), e("AGREEMENT", "kr.a2"), e("APPROVAL", "admin.kr"));
+        Map<String, Object> draft = new LinkedHashMap<>();
+        draft.put("formId", leaveId());
+        draft.put("title", "draft-line");
+        draft.put("saveAsDraft", true);
+        draft.put("line", line);
+        draft.put("agreementMode", "PARALLEL");
+        long docId = json(postJson("/approvals/documents", draft).with(staffKr()), 200).get("docId").asLong();
+
+        JsonNode payload = om.readTree(findDoc(box("TEMP", staffKr()), docId).get("payload_json").asText());
+        JsonNode saved = payload.get("draftLine");
+        assertThat(saved.get("agreementMode").asText()).isEqualTo("PARALLEL");
+        assertThat(saved.get("line")).hasSize(3);
+        assertThat(saved.get("line").get(0).get("type").asText()).isEqualTo("AGREEMENT");
+        assertThat(saved.get("line").get(0).get("userId").asText()).isEqualTo("kr.a1");
+        assertThat(saved.get("line").get(2).get("userId").asText()).isEqualTo("admin.kr");
+
+        Map<String, Object> submit = new LinkedHashMap<>();
+        submit.put("formId", leaveId());
+        submit.put("title", "draft-line");
+        submit.put("line", line);
+        submit.put("agreementMode", "PARALLEL");
+        assertThat(json(putJson("/approvals/documents/" + docId, submit).with(staffKr()), 200).get("status").asText())
+            .isEqualTo("IN_PROGRESS");
+        JsonNode steps = myDoc(docId).get("steps");
+        assertThat(steps.get(0).get("step_order").asInt()).isEqualTo(1);
+        assertThat(steps.get(1).get("step_order").asInt()).isEqualTo(1);
+    }
+
+    // ---------------------------------------------------------------- 7. 기본 결재선 · 조직도
+
+    @Test @Order(7)
+    void 기본_결재선은_기안자_기준으로_풀리고_조직도에는_직위명_필드가_있다() throws Exception {
+        long capexId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "CAPEX_APPROVAL");
+        JsonNode line = json(get("/bff/v1/approvals/forms/" + capexId + "/default-line").with(staffKr()), 200).get("line");
+        assertThat(line).hasSize(2);
+        assertThat(line.get(0).get("userId").asText()).isEqualTo("admin.kr");
+        assertThat(line.get(0).get("type").asText()).isEqualTo("APPROVAL");
+        assertThat(line.get(0).get("role").asText()).isEqualTo("DEPT_HEAD");
+        assertThat(line.get(1).get("userId").asText()).isEqualTo("ceo.kr");
+        assertThat(line.get(1).get("role").asText()).isEqualTo("ENTITY_HEAD");
+
+        JsonNode org = json(get("/bff/v1/approvals/org").with(staffKr()), 200);
+        assertThat(org.get("departments")).isNotEmpty();
+        boolean itDept = false;
+        for (JsonNode d : org.get("departments")) if ("DEPT-KR-IT".equals(d.get("dept_id").asText())) itDept = true;
+        assertThat(itDept).isTrue();
+        JsonNode members = org.get("members");
+        assertThat(members).isNotEmpty();
+        List<String> ids = new ArrayList<>();
+        for (JsonNode m : members) {
+            assertThat(m.has("position_title")).isTrue();
+            ids.add(m.get("user_id").asText());
+        }
+        assertThat(ids).contains("admin.kr", "ceo.kr", "staff.kr", "kr.a1").doesNotContain("staff.vn");
+    }
+
+    // ---------------------------------------------------------------- 8. 양식 기본 결재선 관리
+
+    @Test @Order(8)
+    void 관리자는_양식_기본_결재선에_특정인을_지정할_수_있다() throws Exception {
+        long formId = formId(json(get("/bff/v1/approvals/forms").with(adminKr()), 200), "KR_TPL_TEST");
+        List<Map<String, Object>> steps = List.of(
+            Map.of("type", "AGREEMENT", "userId", "kr.g1"),
+            Map.of("type", "APPROVAL", "role", "DEPT_HEAD"));
+
+        // 일반 사용자는 양식을 수정할 수 없다
+        mvc.perform(putJson("/admin/approval-forms/" + formId, Map.of("defaultSteps", steps)).with(staffKr()))
+            .andExpect(status().isForbidden());
+
+        json(putJson("/admin/approval-forms/" + formId, Map.of("defaultSteps", steps)).with(adminKr()), 200);
+        JsonNode line = json(get("/bff/v1/approvals/forms/" + formId + "/default-line").with(staffKr()), 200).get("line");
+        assertThat(line).hasSize(2);
+        assertThat(line.get(0).get("type").asText()).isEqualTo("AGREEMENT");
+        assertThat(line.get(0).get("userId").asText()).isEqualTo("kr.g1");
+        assertThat(line.get(1).get("type").asText()).isEqualTo("APPROVAL");
+        assertThat(line.get(1).get("userId").asText()).isEqualTo("admin.kr");
+
+        // 역할과 특정인을 동시에 지정한 단계는 거부
+        json(putJson("/admin/approval-forms/" + formId,
+            Map.of("defaultSteps", List.of(Map.of("type", "APPROVAL", "role", "DEPT_HEAD", "userId", "admin.kr")))).with(adminKr()), 400);
+        // 전사 공통(ALL) 양식에는 특정인 지정 불가
+        long leaveId = leaveId();
+        json(putJson("/admin/approval-forms/" + leaveId,
+            Map.of("defaultSteps", List.of(Map.of("type", "APPROVAL", "userId", "admin.kr")))).with(adminKr()), 400);
+        // 거부된 수정은 기존 값을 바꾸지 않는다
+        JsonNode again = json(get("/bff/v1/approvals/forms/" + formId + "/default-line").with(staffKr()), 200).get("line");
+        assertThat(again.get(0).get("userId").asText()).isEqualTo("kr.g1");
+    }
+
+    // ---------------------------------------------------------------- 9. 나의 결재선
+
+    @Test @Order(9)
+    void 나의_결재선은_본인만_저장_조회_삭제하고_같은_이름은_덮어쓴다() throws Exception {
+        Map<String, Object> save = Map.of("name", "팀 결재", "agreementMode", "PARALLEL",
+            "entries", List.of(e("AGREEMENT", "kr.a1"), e("AGREEMENT", "kr.a2"), e("APPROVAL", "admin.kr")));
+        long lineId = json(postJson("/approvals/my-lines", save).with(staffKr()), 200).get("lineId").asLong();
+
+        JsonNode mine = json(get("/bff/v1/approvals/my-lines").with(staffKr()), 200);
+        assertThat(mine).hasSize(1);
+        assertThat(mine.get(0).get("name").asText()).isEqualTo("팀 결재");
+        assertThat(mine.get(0).get("agreementMode").asText()).isEqualTo("PARALLEL");
+        assertThat(mine.get(0).get("entries")).hasSize(3);
+
+        // 같은 이름은 덮어쓴다 (같은 lineId, 내용 교체)
+        long again = json(postJson("/approvals/my-lines", Map.of("name", "팀 결재",
+            "entries", List.of(e("APPROVAL", "ceo.kr")))).with(staffKr()), 200).get("lineId").asLong();
+        assertThat(again).isEqualTo(lineId);
+        mine = json(get("/bff/v1/approvals/my-lines").with(staffKr()), 200);
+        assertThat(mine).hasSize(1);
+        assertThat(mine.get(0).get("entries")).hasSize(1);
+        assertThat(mine.get(0).get("agreementMode").asText()).isEqualTo("SEQUENTIAL");
+
+        // 다른 사용자는 보지도 지우지도 못한다
+        assertThat(json(get("/bff/v1/approvals/my-lines").with(ceoKr()), 200)).isEmpty();
+        json(delete("/bff/v1/approvals/my-lines/" + lineId).with(csrf()).with(ceoKr()), 404);
+        assertThat(json(get("/bff/v1/approvals/my-lines").with(staffKr()), 200)).hasSize(1);
+
+        // 잘못된 항목은 거부 (빈 목록, 마지막이 합의, 본인 포함, 타 법인, 이름 없음)
+        json(postJson("/approvals/my-lines", Map.of("name", "bad", "entries", List.of())).with(staffKr()), 400);
+        json(postJson("/approvals/my-lines", Map.of("name", "bad", "entries", List.of(e("AGREEMENT", "kr.a1")))).with(staffKr()), 400);
+        json(postJson("/approvals/my-lines", Map.of("name", "bad", "entries", List.of(e("APPROVAL", "staff.kr")))).with(staffKr()), 400);
+        json(postJson("/approvals/my-lines", Map.of("name", "bad", "entries", List.of(e("APPROVAL", "staff.vn")))).with(staffKr()), 422);
+        json(postJson("/approvals/my-lines", Map.of("name", " ", "entries", List.of(e("APPROVAL", "admin.kr")))).with(staffKr()), 400);
+        json(postJson("/approvals/my-lines", Map.of("name", "bad", "agreementMode", "X",
+            "entries", List.of(e("APPROVAL", "admin.kr")))).with(staffKr()), 400);
+        assertThat(json(get("/bff/v1/approvals/my-lines").with(staffKr()), 200)).hasSize(1);
+
+        // 본인 결재선 삭제
+        json(delete("/bff/v1/approvals/my-lines/" + lineId).with(csrf()).with(staffKr()), 200);
+        assertThat(json(get("/bff/v1/approvals/my-lines").with(staffKr()), 200)).isEmpty();
+        json(delete("/bff/v1/approvals/my-lines/" + lineId).with(csrf()).with(staffKr()), 404);
+    }
+}

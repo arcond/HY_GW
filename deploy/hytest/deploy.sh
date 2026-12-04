@@ -147,7 +147,9 @@ echo "8443 포털: $(curl -sk -o /dev/null -w '%{http_code}' "https://$PUBLIC_IP
 echo "8443 /gw 경유(점검 입구 8444, 사설 CA 검증): $(curl -s -o /dev/null -w '%{http_code}' --cacert "/home/$OWNER/projects/hy-gw-ca.crt" --connect-to "$PUBLIC_IP:8443:127.0.0.1:8444" "$PUBLIC_URL/bff/v1/health") (입구 전환 뒤 200)"
 systemctl list-timers hy-gw-tls-renew.timer hy-gw-db-backup.timer hy-gw-erp-sync.timer --no-pager | sed -n 1,4p
 echo "== 7b. ERP 동기화 스키마(11, 재실행 가능) 적용 + 시험 실행(반영 안 함)"
-compose exec -T postgres psql -U gw_owner -d groupware -v ON_ERROR_STOP=1 -q < "$APP/infra/db/11_erp_directory_sync.sql"
+for f in 11_erp_directory_sync.sql 12_personal_approval_lines.sql; do
+  compose exec -T postgres psql -U gw_owner -d groupware -v ON_ERROR_STOP=1 -q < "$APP/infra/db/$f"
+done
 /usr/local/sbin/hy-gw-erp-sync --dry-run || echo "ERP 동기화 시험 실행 실패 (그룹웨어 배포는 정상). 확인: sudo hy-gw-erp-sync --dry-run" >&2
 echo "== 8. 백업 1회 실행 (일일 백업 동작 확인)"
 /usr/local/sbin/hy-gw-db-backup

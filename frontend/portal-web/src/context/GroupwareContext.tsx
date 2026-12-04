@@ -13,8 +13,23 @@ export interface ApprovalFormTemplate {
   workflowType: "STANDARD" | "FAST_TRACK" | "CRITICAL";
   slaHours: number;
   minSecurityLevel: SecurityLevel;
-  defaultLineRoles: string[];
+  /** 양식 기본 결재선: 단계마다 역할(DEPT_HEAD 등) 또는 특정인(userId) */
+  defaultSteps: TemplateStep[];
 }
+
+export type LineEntryType = "APPROVAL" | "AGREEMENT";
+export interface TemplateStep { type: LineEntryType; role?: string; userId?: string }
+/** 기안자가 정한 결재선 한 줄 (순서대로) */
+export interface LineEntry { type: LineEntryType; userId: string }
+export type AgreementMode = "SEQUENTIAL" | "PARALLEL";
+
+/** 결재 정보 창의 조직도 */
+export interface OrgTree {
+  departments: { deptId: string; deptName: string; parentDeptId: string | null }[];
+  members: { deptId: string; userId: string; fullName: string; positionTitle: string; isPrimary: boolean }[];
+}
+
+export interface MyApprovalLine { lineId: number; name: string; entries: LineEntry[]; agreementMode: AgreementMode }
 
 /** 결재선 행 유형: 결재, 합의, 참조(순서 없음) */
 export type ApprovalStepType = "APPROVAL" | "AGREEMENT" | "REFERENCE" | "VIEWER";
@@ -38,8 +53,8 @@ export interface ApprovalDocument {
   /** 임시 저장 문서는 문서번호가 없다 */
   docNo: string | null;
   urgent: boolean;
-  /** 임시 저장 문서의 합의·참조·열람자 (이어서 작성용) */
-  draftLine?: { agreementUserIds: string[]; referenceUserIds: string[]; viewerUserIds: string[] };
+  /** 임시 저장 문서의 결재선·참조·열람자 (이어서 작성용). 옛 임시 저장본은 line 없이 agreementUserIds 만 있다 */
+  draftLine?: { line?: LineEntry[]; agreementMode: AgreementMode; agreementUserIds: string[]; referenceUserIds: string[]; viewerUserIds: string[] };
   companyCode: CompanyCode;
   deptName: string;
   formId: number;
@@ -66,14 +81,6 @@ export interface ApprovalCounts {
   referenceUnread: number;
   draftedInProgress: number;
   temp: number;
-}
-
-/** 합의자·참조자로 고를 수 있는 같은 법인 재직자 */
-export interface ApprovalParticipant {
-  userId: string;
-  fullName: string;
-  deptName: string;
-  positionRole: string;
 }
 
 export interface BoardMaster {
@@ -208,6 +215,14 @@ interface GroupwareContextValue {
 
   forms: ApprovalFormTemplate[];
   addApprovalForm: (f: Omit<ApprovalFormTemplate, "formId">) => Promise<void>;
+  /** 관리자: 양식 이름·기본 결재선 등 수정. 서버가 거부하면 오류를 던진다 */
+  updateApprovalForm: (formId: number, patch: Partial<Pick<ApprovalFormTemplate, "formName" | "workflowType" | "minSecurityLevel" | "defaultSteps">>) => Promise<void>;
+  loadOrg: () => Promise<OrgTree>;
+  /** 양식 기본 결재선을 로그인 사용자 기준 실제 사람으로 */
+  loadDefaultLine: (formId: number) => Promise<LineEntry[]>;
+  loadMyLines: () => Promise<MyApprovalLine[]>;
+  saveMyLine: (name: string, entries: LineEntry[], agreementMode: AgreementMode) => Promise<void>;
+  deleteMyLine: (lineId: number) => Promise<void>;
   documents: ApprovalDocument[];
   /** 성공 시 docId, 서버가 거부하면 null */
   draftDocument: (d: DraftRequest) => Promise<number | null>;
@@ -218,7 +233,6 @@ interface GroupwareContextValue {
   discardDraft: (docId: number) => Promise<boolean>;
   approvalCounts: ApprovalCounts;
   loadApprovalBox: (box: ApprovalBox) => Promise<ApprovalDocument[]>;
-  loadParticipants: () => Promise<ApprovalParticipant[]>;
   markReferenceRead: (docId: number) => Promise<void>;
   decideDocument: (docId: number, action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY", comment: string) => Promise<void>;
   downloadApprovalPdf: (docId: number, docNo: string) => Promise<void>;
@@ -242,13 +256,14 @@ interface GroupwareContextValue {
   sendMail: (to: string, subject: string, body: string) => Promise<void>;
 }
 
-/** 기안 요청: 결재자는 서버가 계산하고, 기안자는 합의자·참조자만 추가한다 */
+/** 기안 요청: 기안자가 정한 결재선(결재·합의 순서)과 참조·열람자. 서버가 사람을 다시 검증한다 */
 export interface DraftRequest {
   formId: number;
   title: string;
   content: string;
   securityLevel: SecurityLevel;
-  agreementUserIds: string[];
+  line: LineEntry[];
+  agreementMode: AgreementMode;
   referenceUserIds: string[];
   viewerUserIds: string[];
   urgent: boolean;
@@ -323,7 +338,11 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     const l = parsed.draftLine;
     if (l) {
       const ids = (v: unknown) => (Array.isArray(v) ? v.map(String) : []);
-      draftLine = { agreementUserIds: ids(l.agreementUserIds), referenceUserIds: ids(l.referenceUserIds), viewerUserIds: ids(l.viewerUserIds) };
+      draftLine = {
+        line: Array.isArray(l.line) ? (l.line as Record<string, unknown>[]).map((e) => ({ type: String(e.type) as LineEntryType, userId: String(e.userId) })) : undefined,
+        agreementMode: l.agreementMode === "PARALLEL" ? "PARALLEL" : "SEQUENTIAL",
+        agreementUserIds: ids(l.agreementUserIds), referenceUserIds: ids(l.referenceUserIds), viewerUserIds: ids(l.viewerUserIds),
+      };
     }
   } catch { contentText = ""; }
   const rawSteps = (Array.isArray(d.steps) ? d.steps : []) as Record<string, unknown>[];
@@ -361,6 +380,16 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
       decidedAtUtc: s.decided_at_utc ? String(s.decided_at_utc) : undefined,
     })),
   };
+};
+
+const parseSteps = (raw: unknown): TemplateStep[] => {
+  try {
+    const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
+    return (Array.isArray(arr) ? arr : []).map((s: Record<string, unknown>) => ({
+      type: s.type === "AGREEMENT" ? "AGREEMENT" : "APPROVAL",
+      ...(s.userId ? { userId: String(s.userId) } : { role: String(s.role || "DEPT_HEAD") }),
+    }));
+  } catch { return []; }
 };
 
 const COMPANY_TZ: Record<CompanyCode, string> = {
@@ -458,7 +487,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         workflowType: (String(r.workflow_type) as "STANDARD" | "FAST_TRACK" | "CRITICAL") || "STANDARD",
         slaHours: 24,
         minSecurityLevel: (String(r.min_security_level) as SecurityLevel) || "INTERNAL",
-        defaultLineRoles: ["DEPT_HEAD", "ENTITY_HEAD"],
+        defaultSteps: parseSteps(r.default_steps_json),
       })));
 
       setDocuments(docRows.map(mapDocument));
@@ -542,13 +571,49 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     await refreshAll();
   };
 
+  const updateApprovalForm: GroupwareContextValue["updateApprovalForm"] = async (formId, patch) => {
+    await api(`/admin/approval-forms/${formId}`, { method: "PUT", body: JSON.stringify(patch) });
+    await refreshAll();
+  };
+
+  const loadOrg = useCallback(async (): Promise<OrgTree> => {
+    const r = await api<{ departments: Record<string, unknown>[]; members: Record<string, unknown>[] }>("/approvals/org");
+    return {
+      departments: r.departments.map((d) => ({ deptId: String(d.dept_id), deptName: String(d.dept_name), parentDeptId: d.parent_dept_id ? String(d.parent_dept_id) : null })),
+      members: r.members.map((m) => ({
+        deptId: String(m.dept_id), userId: String(m.user_id), fullName: String(m.full_name || m.user_id),
+        positionTitle: String(m.position_title || ""), isPrimary: Boolean(m.is_primary),
+      })),
+    };
+  }, [api]);
+
+  const loadDefaultLine = useCallback(async (formId: number): Promise<LineEntry[]> =>
+    (await api<{ line: LineEntry[] }>(`/approvals/forms/${formId}/default-line`)).line
+      .map((e) => ({ type: e.type, userId: e.userId })), [api]);
+
+  const loadMyLines = useCallback(async (): Promise<MyApprovalLine[]> =>
+    (await api<Record<string, unknown>[]>("/approvals/my-lines")).map((r) => ({
+      lineId: Number(r.lineId), name: String(r.name),
+      entries: (Array.isArray(r.entries) ? r.entries : []) as LineEntry[],
+      agreementMode: r.agreementMode === "PARALLEL" ? "PARALLEL" : "SEQUENTIAL",
+    })), [api]);
+
+  const saveMyLine = useCallback(async (name: string, entries: LineEntry[], agreementMode: AgreementMode) => {
+    await api("/approvals/my-lines", { method: "POST", body: JSON.stringify({ name, entries, agreementMode }) });
+  }, [api]);
+
+  const deleteMyLine = useCallback(async (lineId: number) => {
+    await api(`/approvals/my-lines/${lineId}`, { method: "DELETE" });
+  }, [api]);
+
   const draftBody = (d: DraftRequest) => JSON.stringify({
     formId: d.formId,
     title: d.title,
     content: d.content,
     securityLevel: d.securityLevel,
     urgent: d.urgent,
-    agreementUserIds: d.agreementUserIds,
+    line: d.line,
+    agreementMode: d.agreementMode,
     referenceUserIds: d.referenceUserIds,
     viewerUserIds: d.viewerUserIds,
     saveAsDraft: d.saveAsDraft,
@@ -583,14 +648,6 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   // 화면 effect 의존성으로 쓰이므로 참조가 바뀌지 않게 메모이즈한다 (무한 재조회 방지)
   const loadApprovalBox = useCallback(async (box: ApprovalBox) =>
     (await api<Record<string, unknown>[]>(`/approvals/documents?box=${box}`)).map(mapDocument), [api]);
-
-  const loadParticipants = useCallback(async () =>
-    (await api<Record<string, unknown>[]>("/approvals/participants")).map((r) => ({
-      userId: String(r.user_id),
-      fullName: String(r.full_name || r.user_id),
-      deptName: String(r.dept_name || r.dept_id || ""),
-      positionRole: String(r.position_role || ""),
-    })), [api]);
 
   const markReferenceRead = useCallback(async (docId: number) => {
     await api(`/approvals/documents/${docId}/read`, { method: "POST" });
@@ -752,9 +809,9 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       backendConnected, currentUser, activeCompany, setActiveCompany, allowedCompanies, activeRole,
       internalNetwork, logout, userId, userName,
       signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
-      forms, addApprovalForm, documents, draftDocument, updateDraft, discardDraft,
+      forms, addApprovalForm, updateApprovalForm, loadOrg, loadDefaultLine, loadMyLines, saveMyLine, deleteMyLine, documents, draftDocument, updateDraft, discardDraft,
       uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment, decideDocument, downloadApprovalPdf,
-      approvalCounts, loadApprovalBox, loadParticipants, markReferenceRead,
+      approvalCounts, loadApprovalBox, markReferenceRead,
       boards, addBoard, recentPosts, recentPostsTotal, boardPage, loadBoardPosts, loadPostDetail, addPost, updatePost, deletePost,
       downloadAttachment, addComment,
       mails, sendMail,
