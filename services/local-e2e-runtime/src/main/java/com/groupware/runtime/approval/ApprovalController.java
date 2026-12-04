@@ -64,7 +64,8 @@ public class ApprovalController {
     public List<Map<String, Object>> listApprovalForms(AuthContext ctx) {
         rlsAudit.applyRls(ctx);
         return jdbc.queryForList(
-            "SELECT form_id, company_code, form_code, form_name, workflow_type, min_security_level, created_at_utc " +
+            "SELECT form_id, company_code, form_code, form_name, workflow_type, min_security_level, created_at_utc, " +
+            "default_steps_json::text AS default_steps_json " +
             "FROM approval_form_templates WHERE active_yn = TRUE AND company_code IN ('ALL', ?) ORDER BY form_id ASC",
             ctx.activeCompanyCode()
         );
@@ -84,7 +85,8 @@ public class ApprovalController {
         String minSec = String.valueOf(req.getOrDefault("minSecurityLevel", "INTERNAL"));
 
         String schemaJson = objectMapper.writeValueAsString(Map.of("fields", List.of("title", "content")));
-        String stepsJson = objectMapper.writeValueAsString(List.of(Map.of("role", "DEPT_HEAD", "timeoutHours", 24)));
+        // 기본 결재선: 역할 또는 특정인 (없으면 부서장 1단계)
+        String stepsJson = objectMapper.writeValueAsString(approvalLineResolver.normalizeTemplateSteps(company, req.get("defaultSteps")));
 
         Long formId = jdbc.queryForObject(
             "INSERT INTO approval_form_templates (category_id, company_code, form_code, form_name, workflow_type, schema_json, default_steps_json, min_security_level, created_by) " +
@@ -93,6 +95,46 @@ public class ApprovalController {
         );
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", String.valueOf(formId), "ADMIN_MANAGE", "ALLOW");
         return Map.of("formId", formId, "companyCode", company, "formCode", formCode, "formName", formName, "workflowType", wfType, "minSecurityLevel", minSec);
+    }
+
+    /** 양식 수정: 이름·워크플로·최소 보안등급·기본 결재선·사용 여부. 양식의 법인 기준으로 관리 권한을 판정한다 */
+    @PutMapping("/admin/approval-forms/{formId}")
+    @Transactional
+    @RequireGroupwareAuthz(resource = "APPROVAL_FORM", action = "ADMIN_MANAGE")
+    public Map<String, Object> updateApprovalForm(AuthContext ctx, @PathVariable Long formId, @RequestBody Map<String, Object> req) throws Exception {
+        rlsAudit.applyRls(ctx);
+        List<Map<String, Object>> forms = jdbc.queryForList(
+            "SELECT company_code, form_name, workflow_type, min_security_level, active_yn, default_steps_json::text AS default_steps_json " +
+            "FROM approval_form_templates WHERE form_id = ? AND company_code IN ('ALL', ?) FOR UPDATE",
+            formId, ctx.activeCompanyCode()
+        );
+        if (forms.isEmpty()) {
+            throw new ResponseStatusException(HttpStatus.NOT_FOUND, "결재 양식을 찾을 수 없습니다.");
+        }
+        Map<String, Object> form = forms.get(0);
+        String company = String.valueOf(form.get("company_code"));
+        authorizer.require(ctx, "APPROVAL_FORM", "ADMIN_MANAGE", Map.of("company_code", company));
+        String formName = req.get("formName") instanceof String s && !s.isBlank() ? s.trim() : String.valueOf(form.get("form_name"));
+        String wfType = req.get("workflowType") instanceof String s && !s.isBlank() ? s.trim() : String.valueOf(form.get("workflow_type"));
+        String minSec = req.get("minSecurityLevel") != null ? SecurityLevels.requireValid(req.get("minSecurityLevel")) : String.valueOf(form.get("min_security_level"));
+        boolean active = req.get("active") instanceof Boolean b ? b : Boolean.TRUE.equals(form.get("active_yn"));
+        String stepsJson = req.containsKey("defaultSteps")
+            ? objectMapper.writeValueAsString(approvalLineResolver.normalizeTemplateSteps(company, req.get("defaultSteps")))
+            : String.valueOf(form.get("default_steps_json"));
+        jdbc.update(
+            "UPDATE approval_form_templates SET form_name = ?, workflow_type = ?, min_security_level = ?, active_yn = ?, default_steps_json = ?::jsonb " +
+            "WHERE form_id = ?",
+            formName, wfType, minSec, active, stepsJson, formId
+        );
+        rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", String.valueOf(formId), "ADMIN_MANAGE", "ALLOW");
+        Map<String, Object> out = new LinkedHashMap<>();
+        out.put("formId", formId);
+        out.put("formName", formName);
+        out.put("workflowType", wfType);
+        out.put("minSecurityLevel", minSec);
+        out.put("active", active);
+        out.put("defaultSteps", objectMapper.readValue(stepsJson, List.class));
+        return out;
     }
 
     // ── 결재 문서 ─────────────────────────────────────────────
@@ -333,22 +375,30 @@ public class ApprovalController {
         if (SecurityLevels.rank(secLevel, 0) < SecurityLevels.rank(minSecLevel, 2)) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "이 양식은 보안등급 " + minSecLevel + " 이상으로만 기안할 수 있습니다.");
         }
-        // 결재선은 서버가 양식 정의 + ERP 조직 계층으로 계산한다 (클라이언트 지정 불가, 기안자 자기 결재 불가)
-        // 기안자는 같은 법인 재직자를 합의자·참조자·열람자로 추가만 할 수 있다 (양식 결재자 변경·삭제 불가)
-        // 임시 저장도 같은 검증을 거치고, 저장된 참여자 ID는 상신 때 다시 검증된다
-        ApprovalLineResolver.ResolvedLine resolved = approvalLineResolver.resolveWithParticipants(
-            ctx.activeCompanyCode(), ctx.userId(), ctx.activeDeptId(), (String) form.get("default_steps_json"),
-            req.get("agreementUserIds"), req.get("referenceUserIds"), req.get("viewerUserIds")
-        );
+        // 결재선: 요청에 line(기안자가 편집한 결재선)이 있으면 그대로 검증해 쓰고(2026-12-04 결정: 자유 편집),
+        // 없으면 양식 기본 결재선 + 추가 합의(뒤에 붙음)로 서버가 계산한다 (기존 요청 호환).
+        // 어느 쪽이든 같은 법인 재직자만, 기안자 본인·중복 불가, 마지막은 결재자. 임시 저장도 같은 검증을 거치고 상신 때 다시 검증한다.
+        boolean customLine = req.get("line") != null;
+        ApprovalLineResolver.ResolvedLine resolved = customLine
+            ? approvalLineResolver.resolveCustomLine(ctx.activeCompanyCode(), ctx.userId(), req.get("line"),
+                req.get("agreementMode"), req.get("referenceUserIds"), req.get("viewerUserIds"))
+            : approvalLineResolver.resolveWithParticipants(
+                ctx.activeCompanyCode(), ctx.userId(), ctx.activeDeptId(), (String) form.get("default_steps_json"),
+                req.get("agreementUserIds"), req.get("referenceUserIds"), req.get("viewerUserIds"));
 
         if (saveAsDraft) {
-            List<String> agreementIds = resolved.steps().stream().filter(st -> "AGREEMENT".equals(st.role()))
-                .map(ApprovalLineResolver.ResolvedStep::approverUserId).toList();
-            String draftPayload = objectMapper.writeValueAsString(Map.of("content", content, "draftLine", Map.of(
-                "agreementUserIds", agreementIds,
-                "referenceUserIds", resolved.referenceUserIds(),
-                "viewerUserIds", resolved.viewerUserIds()
-            )));
+            Map<String, Object> draftLine = new LinkedHashMap<>();
+            if (customLine) {
+                draftLine.put("line", resolved.steps().stream()
+                    .map(st -> Map.of("type", st.stepType(), "userId", st.approverUserId())).toList());
+                draftLine.put("agreementMode", ApprovalLineResolver.isParallel(req.get("agreementMode")) ? "PARALLEL" : "SEQUENTIAL");
+            } else {
+                draftLine.put("agreementUserIds", resolved.steps().stream().filter(st -> "AGREEMENT".equals(st.role()))
+                    .map(ApprovalLineResolver.ResolvedStep::approverUserId).toList());
+            }
+            draftLine.put("referenceUserIds", resolved.referenceUserIds());
+            draftLine.put("viewerUserIds", resolved.viewerUserIds());
+            String draftPayload = objectMapper.writeValueAsString(Map.of("content", content, "draftLine", draftLine));
             if (draftId == null) {
                 draftId = jdbc.queryForObject(
                     "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, is_urgent) " +
@@ -416,10 +466,12 @@ public class ApprovalController {
         // 대외비 문서는 메일 제목·본문에 내용을 싣지 않는다 (메일은 사내망/정규직 조건 밖으로 전달될 수 있음)
         String mailBody = "신규 결재 문서가 상신되었습니다.\n보안등급: " + secLevel
             + ("CONFIDENTIAL".equals(secLevel) ? "\n내용: [대외비] 그룹웨어에서 확인하세요." : "\n내용: " + content);
-        // 요청 알림은 1단계 결재자(또는 합의자)에게만, 참조 알림은 참조자에게 (열람자는 최종 승인 때) 발송
-        ApprovalLineResolver.ResolvedStep first = line.get(0);
-        mailer.sendSilently(NotificationMailer.addressOf(first.approverUserId()),
-            urgentPrefix(urgent) + requestPrefix(first.stepType()) + " " + docNo + " " + mailTitle(title, secLevel), mailBody);
+        // 요청 알림은 1단계(병렬 합의면 그 단계의 모두)에게만, 참조 알림은 참조자에게 (열람자는 최종 승인 때) 발송
+        for (ApprovalLineResolver.ResolvedStep first : line) {
+            if (first.stepOrder() != 1) break;
+            mailer.sendSilently(NotificationMailer.addressOf(first.approverUserId()),
+                urgentPrefix(urgent) + requestPrefix(first.stepType()) + " " + docNo + " " + mailTitle(title, secLevel), mailBody);
+        }
         for (String referenceUser : resolved.referenceUserIds()) {
             mailer.sendSilently(NotificationMailer.addressOf(referenceUser),
                 "[결재 참조] " + docNo + " " + mailTitle(title, secLevel), mailBody);
@@ -473,17 +525,25 @@ public class ApprovalController {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "이미 처리가 완료된 결재 문서입니다.");
         }
 
-        // 참조·열람(REFERENCE/VIEWER) 행은 결재 순서에 들어가지 않는다
-        List<Map<String, Object>> steps = jdbc.queryForList(
-            "SELECT approver_user_id, step_type, decision_status FROM approval_line_steps " +
-            "WHERE doc_id = ? AND step_order = ? AND step_type NOT IN ('REFERENCE','VIEWER') FOR UPDATE",
+        // 참조·열람(REFERENCE/VIEWER) 행은 결재 순서에 들어가지 않는다.
+        // 병렬 합의 단계는 같은 단계 번호에 여러 줄이 있다: 처리자의 줄(지정자 본인 우선, 없으면 대결로 맡은 줄)만 처리한다.
+        List<Map<String, Object>> pending = jdbc.queryForList(
+            "SELECT step_id, approver_user_id, step_type FROM approval_line_steps " +
+            "WHERE doc_id = ? AND step_order = ? AND step_type NOT IN ('REFERENCE','VIEWER') AND decision_status = 'PENDING' " +
+            "ORDER BY step_id FOR UPDATE",
             docId, currentOrder
         );
-        if (steps.isEmpty() || !"PENDING".equals(String.valueOf(steps.get(0).get("decision_status")))) {
+        if (pending.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "현재 결재 단계가 유효하지 않습니다.");
         }
-        String approver = String.valueOf(steps.get(0).get("approver_user_id"));
-        boolean isAgreement = "AGREEMENT".equals(String.valueOf(steps.get(0).get("step_type")));
+        Map<String, Object> myStep = pending.stream()
+            .filter(s -> ctx.userId().equals(String.valueOf(s.get("approver_user_id")))).findFirst()
+            .orElseGet(() -> pending.stream()
+                .filter(s -> hasValidAgency(docCompany, String.valueOf(s.get("approver_user_id")), ctx.userId(), securityLevel))
+                .findFirst().orElse(pending.get(0)));
+        long myStepId = ((Number) myStep.get("step_id")).longValue();
+        String approver = String.valueOf(myStep.get("approver_user_id"));
+        boolean isAgreement = "AGREEMENT".equals(String.valueOf(myStep.get("step_type")));
 
         // 3) 현재 단계 지정 결재자 본인 또는 유효 기간·보안등급 범위 안의 대결자만 처리 가능
         boolean isDesignated = approver.equals(ctx.userId());
@@ -508,12 +568,12 @@ public class ApprovalController {
         if ("ARBITRARY".equals(action) && (!isDesignated || "CRITICAL".equals(String.valueOf(doc.get("workflow_type"))))) {
             throw new ResponseStatusException(HttpStatus.FORBIDDEN, "이 문서는 전결 처리할 수 없습니다.");
         }
-        // 뒤에 남은 합의가 있으면 전결 불가 (전결로 합의 절차를 건너뛰는 것 차단)
+        // 남은 합의가 있으면 전결 불가 (전결로 합의 절차를 건너뛰는 것 차단)
         if ("ARBITRARY".equals(action)) {
             Integer pendingAgreements = jdbc.queryForObject(
                 "SELECT COUNT(*) FROM approval_line_steps WHERE doc_id = ? AND step_type = 'AGREEMENT' " +
-                "AND step_order > ? AND decision_status = 'PENDING'",
-                Integer.class, docId, currentOrder
+                "AND step_order >= ? AND step_id <> ? AND decision_status = 'PENDING'",
+                Integer.class, docId, currentOrder, myStepId
             );
             if (pendingAgreements != null && pendingAgreements > 0) {
                 throw new ResponseStatusException(HttpStatus.FORBIDDEN, "합의가 남아 있어 전결할 수 없습니다.");
@@ -527,21 +587,27 @@ public class ApprovalController {
         };
         jdbc.update(
             "UPDATE approval_line_steps SET decision_status = ?, acted_by_user_id = ?, comment = ?, decided_at_utc = (NOW() AT TIME ZONE 'UTC') " +
-            "WHERE doc_id = ? AND step_order = ? AND decision_status = 'PENDING'",
-            stepStatus, isAgent ? ctx.userId() : null, comment, docId, currentOrder
+            "WHERE step_id = ? AND decision_status = 'PENDING'",
+            stepStatus, isAgent ? ctx.userId() : null, comment, myStepId
         );
 
-        Integer lastOrder = jdbc.queryForObject(
-            "SELECT MAX(step_order) FROM approval_line_steps WHERE doc_id = ? AND step_type NOT IN ('REFERENCE','VIEWER')", Integer.class, docId);
-        int maxOrder = lastOrder != null ? lastOrder : currentOrder;
+        // 다음 상태: 반려·전결은 즉시 종료, 같은 단계에 남은 병렬 합의가 있으면 그대로, 아니면 다음 단계(없으면 완료)
         String nextStatus = prevStatus;
         int nextOrder = currentOrder;
+        boolean stageDone = pending.size() == 1;
         if ("REJECT".equals(action)) {
             nextStatus = "REJECTED";
-        } else if ("ARBITRARY".equals(action) || currentOrder >= maxOrder) {
+        } else if ("ARBITRARY".equals(action)) {
             nextStatus = "APPROVED";
-        } else {
-            nextOrder = currentOrder + 1;
+        } else if (stageDone) {
+            Integer following = jdbc.queryForObject(
+                "SELECT MIN(step_order) FROM approval_line_steps WHERE doc_id = ? AND step_order > ? AND step_type NOT IN ('REFERENCE','VIEWER')",
+                Integer.class, docId, currentOrder);
+            if (following == null) {
+                nextStatus = "APPROVED";
+            } else {
+                nextOrder = following;
+            }
         }
 
         jdbc.update(
@@ -555,7 +621,10 @@ public class ApprovalController {
         );
 
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), action, "ALLOW");
-        notifyDecision(doc, docId, nextStatus, nextOrder, stepStatus, comment, ctx.userId());
+        // 병렬 합의 단계가 아직 진행 중이면(다른 합의자 대기) 알림을 보내지 않는다
+        if (!nextStatus.equals(prevStatus) || nextOrder != currentOrder) {
+            notifyDecision(doc, docId, nextStatus, nextOrder, stepStatus, comment, ctx.userId());
+        }
         return Map.of("docId", docId, "status", nextStatus, "stepStatus", stepStatus);
     }
 
@@ -595,10 +664,12 @@ public class ApprovalController {
             "WHERE doc_id = ? AND step_order = ? AND step_type NOT IN ('REFERENCE','VIEWER') AND decision_status = 'PENDING'",
             docId, nextOrder
         );
-        if (!next.isEmpty() && !String.valueOf(next.get(0).get("approver_user_id")).equals(actorUserId)) {
-            String nextUser = String.valueOf(next.get(0).get("approver_user_id"));
+        // 다음 단계가 병렬 합의면 그 단계의 모두에게 보낸다
+        for (Map<String, Object> step : next) {
+            String nextUser = String.valueOf(step.get("approver_user_id"));
+            if (nextUser.equals(actorUserId)) continue;
             mailer.sendSilently(NotificationMailer.addressOf(nextUser),
-                urgentPrefix(Boolean.TRUE.equals(doc.get("is_urgent"))) + requestPrefix(String.valueOf(next.get(0).get("step_type"))) + " " + docNo + " " + title,
+                urgentPrefix(Boolean.TRUE.equals(doc.get("is_urgent"))) + requestPrefix(String.valueOf(step.get("step_type"))) + " " + docNo + " " + title,
                 "결재 차례가 되었습니다.\n이전 단계: " + stepStatus + " (" + actorUserId + ")\n보안등급: " + securityLevel + commentLine);
         }
     }
