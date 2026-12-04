@@ -148,6 +148,8 @@ chown "$OWNER:$OWNER" "$SECRETS/.env"; chmod 600 "$SECRETS/.env"
 
 echo "== 6. 빌드·기동 (처음에는 이미지·의존성 내려받기로 수 분 걸림)"
 compose up -d --build --remove-orphans
+# gw-web nginx는 backend·keycloak 주소를 시작할 때만 찾는다. 둘만 다시 만들어지면 옛 주소(서로 뒤바뀔 수 있음)로 보내므로 항상 재시작한다
+compose restart web
 
 echo "== 7. 상태 확인"
 ok=""

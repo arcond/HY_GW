@@ -792,10 +792,13 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   };
 
   const logout = async () => {
+    // 서버가 정한 로그아웃 뒤 주소(SSO에서는 포털)로 간다. 그룹웨어 첫 화면으로 가면 SSO로 바로 다시 로그인된다.
+    let next = BASE;
     try {
-      await fetch(`${BASE}bff/v1/logout`, { method: "POST", credentials: "same-origin", headers: requestHeaders("POST") });
+      const res = await fetch(`${BASE}bff/v1/logout`, { method: "POST", credentials: "same-origin", headers: requestHeaders("POST") });
+      if (res.redirected) next = res.url;
     } finally {
-      window.location.href = BASE;
+      window.location.href = next;
     }
   };
 
