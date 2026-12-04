@@ -88,8 +88,28 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
+# ERP 직원·부서 동기화: 매일 12:50 KST (백업 뒤). 읽기 전용 ERP 조회 → gw_sync_erp_directory()
+install -m 755 -o root -g root "$STAGE/erp-sync/run-erp-sync.sh" /usr/local/sbin/hy-gw-erp-sync
+cat > /etc/systemd/system/hy-gw-erp-sync.service <<'UNIT'
+[Unit]
+Description=hy-gw ERP employee/department sync (read-only ERP)
+Requires=docker.service
+After=docker.service hy-erp-live-query.service
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/hy-gw-erp-sync
+UNIT
+cat > /etc/systemd/system/hy-gw-erp-sync.timer <<'UNIT'
+[Unit]
+Description=Daily hy-gw ERP directory sync
+[Timer]
+OnCalendar=*-*-* 12:50:00 Asia/Seoul
+Persistent=true
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl daemon-reload
-systemctl enable --now hy-gw-tls-renew.timer hy-gw-db-backup.timer >/dev/null
+systemctl enable --now hy-gw-tls-renew.timer hy-gw-db-backup.timer hy-gw-erp-sync.timer >/dev/null
 /usr/local/sbin/hy-gw-tls-renew
 
 echo "== 4. 기존 DB 백업 (있으면)"
@@ -125,7 +145,10 @@ echo "관리 콘솔 차단: $(curl -sk -o /dev/null -w '%{http_code}' "$INTERNAL
 echo "9443 외부 리스너: $(ss -ltn "( sport = :9443 )" | grep -c "$PUBLIC_IP:9443") (0 기대: 루프백만)"
 echo "8443 포털: $(curl -sk -o /dev/null -w '%{http_code}' "https://$PUBLIC_IP:8443/api/auth-status")  8000 리스너: $(ss -ltn '( sport = :8000 )' | grep -c LISTEN)"
 echo "8443 /gw 경유(점검 입구 8444, 사설 CA 검증): $(curl -s -o /dev/null -w '%{http_code}' --cacert "/home/$OWNER/projects/hy-gw-ca.crt" --connect-to "$PUBLIC_IP:8443:127.0.0.1:8444" "$PUBLIC_URL/bff/v1/health") (입구 전환 뒤 200)"
-systemctl list-timers hy-gw-tls-renew.timer hy-gw-db-backup.timer --no-pager | sed -n 1,3p
+systemctl list-timers hy-gw-tls-renew.timer hy-gw-db-backup.timer hy-gw-erp-sync.timer --no-pager | sed -n 1,4p
+echo "== 7b. ERP 동기화 스키마(11, 재실행 가능) 적용 + 시험 실행(반영 안 함)"
+compose exec -T postgres psql -U gw_owner -d groupware -v ON_ERROR_STOP=1 -q < "$APP/infra/db/11_erp_directory_sync.sql"
+/usr/local/sbin/hy-gw-erp-sync --dry-run || echo "ERP 동기화 시험 실행 실패 (그룹웨어 배포는 정상). 확인: sudo hy-gw-erp-sync --dry-run" >&2
 echo "== 8. 백업 1회 실행 (일일 백업 동작 확인)"
 /usr/local/sbin/hy-gw-db-backup
 echo "완료: $PUBLIC_URL  (PC 신뢰 등록용 CA: /home/$OWNER/projects/hy-gw-ca.crt)"

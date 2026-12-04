@@ -43,6 +43,14 @@ jobs:
             services/*/build/reports/tests/
           if-no-files-found: ignore
 
+  erp-sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: ERP directory export rules (python unittest)
+        run: python3 -m unittest discover -s deploy/hytest/erp-sync -v
+
   frontend:
     runs-on: ubuntu-latest
     timeout-minutes: 15
