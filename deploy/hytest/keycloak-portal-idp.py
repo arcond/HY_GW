@@ -5,6 +5,7 @@
 - Keycloak 사용자는 첫 로그인 때 자동으로 만들고(프로필 확인 화면 없음), 매 로그인마다 포털 값으로 덮어쓴다.
 - 포털 roles 클레임의 SYSTEM_ADMIN 은 realm 역할 SYSTEM_ADMIN 으로 (없어지면 회수, FORCE).
 - 클라이언트 비밀값은 ${PORTAL_OIDC_CLIENT_SECRET} 자리표시자로 두고 Keycloak이 가져올 때 환경 변수로 채운다.
+- 데모 비밀번호 계정(admin.kr 등)은 넣지 않는다: hytest 로그인은 포털 ERP 계정뿐 (CI realm 에는 그대로 있다).
 """
 import json
 import sys
@@ -40,4 +41,5 @@ realm["identityProviderMappers"] = [{
     "identityProviderMapper": "oidc-role-idp-mapper",
     "config": {"syncMode": "FORCE", "claim": "roles", "claim.value": "SYSTEM_ADMIN", "role": "SYSTEM_ADMIN"},
 }]
+realm["users"] = []  # Keycloak 비밀번호 로그인 막기: 로컬 계정 0개 (포털에서 온 사용자는 첫 로그인 때 자동 생성)
 json.dump(realm, sys.stdout, ensure_ascii=False, indent=2)
