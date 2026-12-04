@@ -51,6 +51,10 @@ groupware:
   security:
     mode: bff
     frontend-url: "${GROUPWARE_PUBLIC_BASE_URL:http://localhost:5173}/"
+    # SSO: 값이 있으면 로그인을 Keycloak 로그인 화면 대신 이 IdP(예: portal)로 바로 보낸다. ?direct=1 은 Keycloak 화면 (E2E·점검용)
+    idp-hint: "${GROUPWARE_IDP_HINT:}"
+    # 로그아웃 뒤 이동할 주소. 비우면 frontend-url (SSO에서는 포털로 보낸다)
+    logout-url: "${GROUPWARE_LOGOUT_URL:}"
     # 직전 홉이 이 대역일 때만 X-Forwarded-For / X-Edge-Region을 신뢰 (예: Gateway, Edge 프록시)
     trusted-proxies: "${GROUPWARE_TRUSTED_PROXIES:}"
     # 사내망/VPN으로 인정할 클라이언트 IP 대역. 비우면 모든 접속을 사외망으로 처리
