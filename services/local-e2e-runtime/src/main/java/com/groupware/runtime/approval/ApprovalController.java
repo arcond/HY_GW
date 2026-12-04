@@ -63,10 +63,13 @@ public class ApprovalController {
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "READ")
     public List<Map<String, Object>> listApprovalForms(AuthContext ctx) {
         rlsAudit.applyRls(ctx);
+        // 분류(양식 선택 창의 트리)와 구조화 입력 정의(schema_json: fields·retentionYears·notes)도 함께 내려준다
         return jdbc.queryForList(
-            "SELECT form_id, company_code, form_code, form_name, workflow_type, min_security_level, created_at_utc, " +
-            "default_steps_json::text AS default_steps_json " +
-            "FROM approval_form_templates WHERE active_yn = TRUE AND company_code IN ('ALL', ?) ORDER BY form_id ASC",
+            "SELECT f.form_id, f.company_code, f.form_code, f.form_name, f.workflow_type, f.min_security_level, f.created_at_utc, " +
+            "f.default_steps_json::text AS default_steps_json, f.schema_json::text AS schema_json, " +
+            "c.category_name, c.sort_order AS category_sort " +
+            "FROM approval_form_templates f JOIN approval_form_categories c ON c.category_id = f.category_id " +
+            "WHERE f.active_yn = TRUE AND f.company_code IN ('ALL', ?) ORDER BY c.sort_order, f.form_name, f.form_id",
             ctx.activeCompanyCode()
         );
     }
@@ -357,7 +360,7 @@ public class ApprovalController {
         }
         Long formId = formNo.longValue();
         List<Map<String, Object>> forms = jdbc.queryForList(
-            "SELECT default_steps_json::text AS default_steps_json, min_security_level FROM approval_form_templates " +
+            "SELECT default_steps_json::text AS default_steps_json, schema_json::text AS schema_json, min_security_level FROM approval_form_templates " +
             "WHERE form_id = ? AND active_yn = TRUE AND company_code IN ('ALL', ?)",
             formId, ctx.activeCompanyCode()
         );
@@ -369,6 +372,13 @@ public class ApprovalController {
         String content = String.valueOf(req.getOrDefault("content", ""));
         boolean urgent = Boolean.TRUE.equals(req.get("urgent"));
         boolean saveAsDraft = Boolean.TRUE.equals(req.get("saveAsDraft"));
+        // 구조화 양식이면 항목 값을 양식 정의대로 검증·정규화한다 (필수 항목은 상신 때만, 사용일수는 서버 계산)
+        List<com.fasterxml.jackson.databind.JsonNode> fieldDefs = ApprovalFormFields.definitions(objectMapper, (String) form.get("schema_json"));
+        Map<String, Object> fields = ApprovalFormFields.validate(fieldDefs, req.get("fields"), !saveAsDraft);
+        String opinion = req.get("opinion") instanceof String o ? o.trim() : "";
+        if (opinion.length() > 1000) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "기안의견은 1000자를 넘을 수 없습니다.");
+        }
         String secLevel = SecurityLevels.requireValid(req.getOrDefault("securityLevel", "INTERNAL"));
         // 양식의 최소 보안등급보다 낮게 기안할 수 없다 (예: 설비투자 품의서를 PUBLIC으로 낮춰 노출하는 것 차단)
         String minSecLevel = String.valueOf(form.get("min_security_level"));
@@ -398,7 +408,7 @@ public class ApprovalController {
             }
             draftLine.put("referenceUserIds", resolved.referenceUserIds());
             draftLine.put("viewerUserIds", resolved.viewerUserIds());
-            String draftPayload = objectMapper.writeValueAsString(Map.of("content", content, "draftLine", draftLine));
+            String draftPayload = objectMapper.writeValueAsString(Map.of("content", content, "fields", fields, "draftLine", draftLine));
             if (draftId == null) {
                 draftId = jdbc.queryForObject(
                     "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, is_urgent) " +
@@ -423,7 +433,7 @@ public class ApprovalController {
         List<ApprovalLineResolver.ResolvedStep> line = resolved.steps();
         Long seq = jdbc.queryForObject("SELECT nextval('approval_doc_no_seq')", Long.class);
         String docNo = ctx.activeCompanyCode() + "-" + java.time.Year.now(java.time.ZoneOffset.UTC) + "-" + String.format("%06d", seq);
-        String payloadJson = objectMapper.writeValueAsString(Map.of("content", content));
+        String payloadJson = objectMapper.writeValueAsString(Map.of("content", content, "fields", fields, "opinion", opinion));
 
         Long docId;
         if (draftId == null) {
@@ -458,14 +468,16 @@ public class ApprovalController {
             insertUnorderedStep(docId, ctx.activeCompanyCode(), viewerUser, "VIEWER");
         }
         jdbc.update(
-            "INSERT INTO approval_histories (doc_id, company_code, actor_user_id, action_type, step_order, from_status, to_status, comments) VALUES (?, ?, ?, 'SUBMIT', 0, 'DRAFT', 'IN_PROGRESS', '신규 기안 상신')",
-            docId, ctx.activeCompanyCode(), ctx.userId()
+            "INSERT INTO approval_histories (doc_id, company_code, actor_user_id, action_type, step_order, from_status, to_status, comments) VALUES (?, ?, ?, 'SUBMIT', 0, 'DRAFT', 'IN_PROGRESS', ?)",
+            docId, ctx.activeCompanyCode(), ctx.userId(), opinion.isEmpty() ? "신규 기안 상신" : opinion
         );
 
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), "CREATE", "ALLOW");
         // 대외비 문서는 메일 제목·본문에 내용을 싣지 않는다 (메일은 사내망/정규직 조건 밖으로 전달될 수 있음)
         String mailBody = "신규 결재 문서가 상신되었습니다.\n보안등급: " + secLevel
-            + ("CONFIDENTIAL".equals(secLevel) ? "\n내용: [대외비] 그룹웨어에서 확인하세요." : "\n내용: " + content);
+            + ("CONFIDENTIAL".equals(secLevel) ? "\n내용: [대외비] 그룹웨어에서 확인하세요."
+                : "\n" + ApprovalFormFields.summary(fieldDefs, fields) + (content.isBlank() ? "" : "\n내용: " + content)
+                    + (opinion.isEmpty() ? "" : "\n기안의견: " + opinion));
         // 요청 알림은 1단계(병렬 합의면 그 단계의 모두)에게만, 참조 알림은 참조자에게 (열람자는 최종 승인 때) 발송
         for (ApprovalLineResolver.ResolvedStep first : line) {
             if (first.stepOrder() != 1) break;

@@ -1,8 +1,10 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ApprovalBox, ApprovalDocument, ApprovalStep, OrgTree, SecurityLevel, useGroupware,
+  ApprovalBox, ApprovalDocument, ApprovalStep, FormFieldValues, OrgTree, SecurityLevel, useGroupware,
 } from "../context/GroupwareContext";
 import { ApprovalLineDialog, ApprovalLineValue, LINE_TYPE_LABEL, memberLabel } from "../components/ApprovalLineDialog";
+import { FormPickerDialog } from "../components/FormPickerDialog";
+import { FormFieldsInput, FormFieldsView, missingRequired } from "../components/FormFields";
 
 /** 문서함 탭 (운영 그룹웨어의 결재 대기·예정·기안·결재·참조 문서함 구성을 따른다) */
 const BOXES: { key: ApprovalBox; label: string }[] = [
@@ -29,7 +31,7 @@ const statusBadge = (s: ApprovalStep["decisionStatus"]) =>
 /** [전자결재 모듈] — 문서함 · 기안(합의·참조 지정) · 결재/합의 처리 · 전자서명 · ABAC PDF 출력 */
 export const ApprovalPage: React.FC = () => {
   const {
-    activeCompany, internalNetwork, userId,
+    activeCompany, internalNetwork, userId, currentUser,
     forms, draftDocument, updateDraft, discardDraft, decideDocument, downloadApprovalPdf,
     uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment,
     approvalCounts, loadApprovalBox, loadOrg, loadDefaultLine, markReferenceRead,
@@ -44,7 +46,13 @@ export const ApprovalPage: React.FC = () => {
 
   // 기안 작성 폼 상태 (결재선은 양식 기본값에서 시작해 기안자가 결재 정보 창에서 바꾼다)
   const availableForms = forms.filter((f) => f.companyCode === "ALL" || f.companyCode === activeCompany);
-  const [selectedFormId, setSelectedFormId] = useState<number>(availableForms[0]?.formId ?? 1);
+  /** 고른 양식 (없으면 "새 결재 진행" 때 양식 선택 창을 연다) */
+  const [selectedFormId, setSelectedFormId] = useState<number | null>(null);
+  const selectedForm = availableForms.find((f) => f.formId === selectedFormId) ?? null;
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [fieldValues, setFieldValues] = useState<FormFieldValues>({});
+  const [submitOpen, setSubmitOpen] = useState(false);
+  const [opinion, setOpinion] = useState("");
   const [draftTitle, setDraftTitle] = useState("");
   const [draftContent, setDraftContent] = useState("");
   const [draftSec, setDraftSec] = useState<SecurityLevel>("INTERNAL");
@@ -80,7 +88,7 @@ export const ApprovalPage: React.FC = () => {
   }, [subTab, activeCompany, loadOrg]);
 
   useEffect(() => {
-    if (subTab !== "draft" || lineFormId === selectedFormId) return;
+    if (subTab !== "draft" || selectedFormId == null || lineFormId === selectedFormId) return;
     setLineFormId(selectedFormId);
     loadDefaultLine(selectedFormId)
       .then((line) => setLineValue((v) => ({ ...v, line })))
@@ -108,7 +116,25 @@ export const ApprovalPage: React.FC = () => {
     setUrgent(false);
     setPendingFiles([]);
     setExistingFiles([]);
+    setFieldValues({});
+    setOpinion("");
+    setSelectedFormId(null);
   };
+
+  /** "새 결재 진행": 쓰던 문서가 없으면 양식 선택 창부터 */
+  const startNewDraft = () => {
+    setSubTab("draft");
+    if (selectedFormId == null) setPickerOpen(true);
+  };
+
+  const pickForm = (formId: number) => {
+    // 다른 양식이면 항목 구성이 달라지므로 입력값을 비운다
+    if (formId !== selectedFormId) setFieldValues({});
+    setSelectedFormId(formId);
+    setPickerOpen(false);
+  };
+
+  const deptLabel = org?.departments.find((d) => d.deptId === currentUser?.deptId)?.deptName ?? currentUser?.deptId ?? "-";
 
   const formatSize = (bytes: number) =>
     bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : `${Math.max(1, Math.round(bytes / 1024))}KB`;
@@ -118,14 +144,16 @@ export const ApprovalPage: React.FC = () => {
   };
 
   const saveDraftForm = async (saveAsDraft: boolean) => {
-    const form = availableForms.find((f) => f.formId === selectedFormId) ?? availableForms[0];
-    if (!draftTitle.trim() || !form) { alert("제목을 입력하세요."); return; }
-    if (!saveAsDraft && !draftContent.trim()) { alert("기안 내용을 입력하세요."); return; }
+    const form = selectedForm;
+    if (!form) { setPickerOpen(true); return; }
+    if (!draftTitle.trim()) { alert("제목을 입력하세요."); return; }
     if (lineValue.line.length === 0) { alert("결재선을 지정하세요."); return; }
     const req = {
       formId: form.formId,
       title: draftTitle,
       content: draftContent,
+      fields: fieldValues,
+      opinion: saveAsDraft ? "" : opinion,
       securityLevel: draftSec,
       urgent,
       line: lineValue.line,
@@ -150,20 +178,29 @@ export const ApprovalPage: React.FC = () => {
       if (!saveAsDraft && (await updateDraft(docId, req)) == null) { setEditingDocId(docId); setPendingFiles([]); return; }
     }
     resetCompose();
+    setSubmitOpen(false);
     setSelectedDocId(null);
     setBox(saveAsDraft ? "TEMP" : "DRAFTED");
     setSubTab("inbox");
   };
 
+  /** "결재요청": 입력을 확인한 뒤 기안의견·긴급을 받는 창을 연다 (실제 상신은 그 창에서) */
   const handleDraftSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    void saveDraftForm(false);
+    if (!selectedForm) { setPickerOpen(true); return; }
+    if (!draftTitle.trim()) { alert("제목을 입력하세요."); return; }
+    const missing = missingRequired(selectedForm.fields, fieldValues);
+    if (missing) { alert(`${missing}을(를) 입력하세요.`); return; }
+    if (selectedForm.fields.length === 0 && !draftContent.trim()) { alert("기안 내용을 입력하세요."); return; }
+    if (lineValue.line.length === 0) { alert("결재선을 지정하세요."); return; }
+    setSubmitOpen(true);
   };
 
   const continueDraft = (d: ApprovalDocument) => {
     setSelectedFormId(d.formId);
     setDraftTitle(d.title);
     setDraftContent(d.content);
+    setFieldValues(d.fields);
     setDraftSec(d.securityLevel);
     setUrgent(d.urgent);
     // 결재선이 저장돼 있으면 그대로, 옛 임시 저장본(합의자만 저장)이면 양식 기본값을 다시 불러온다
@@ -244,8 +281,8 @@ export const ApprovalPage: React.FC = () => {
         <button className={`tab-btn ${subTab === "inbox" ? "active" : ""}`} onClick={() => setSubTab("inbox")}>
           결재 문서함
         </button>
-        <button className={`tab-btn ${subTab === "draft" ? "active" : ""}`} onClick={() => setSubTab("draft")}>
-          + 새 기안 작성
+        <button className={`tab-btn ${subTab === "draft" ? "active" : ""}`} onClick={startNewDraft}>
+          + 새 결재 진행
         </button>
         <button className={`tab-btn ${subTab === "sign" ? "active" : ""}`} onClick={() => setSubTab("sign")}>
           전자서명 관리
@@ -363,9 +400,18 @@ export const ApprovalPage: React.FC = () => {
                     </div>
                   )}
 
-                  <div style={{ background: "#f8fafc", padding: 14, borderRadius: 8, margin: "12px 0", whiteSpace: "pre-wrap" }}>
-                    {selectedDoc.content}
-                  </div>
+                  {(() => {
+                    const defs = forms.find((f) => f.formId === selectedDoc.formId)?.fields ?? [];
+                    return defs.length > 0 && <div style={{ margin: "12px 0" }}><FormFieldsView defs={defs} values={selectedDoc.fields} /></div>;
+                  })()}
+                  {selectedDoc.content && (
+                    <div style={{ background: "#f8fafc", padding: 14, borderRadius: 8, margin: "12px 0", whiteSpace: "pre-wrap" }}>
+                      {selectedDoc.content}
+                    </div>
+                  )}
+                  {selectedDoc.opinion && (
+                    <div style={{ fontSize: 12.5, color: "#475569", marginBottom: 12 }}><b>기안의견:</b> {selectedDoc.opinion}</div>
+                  )}
                   {selectedDoc.attachments.length > 0 && (
                     <div style={{ marginBottom: 12, display: "flex", flexWrap: "wrap", gap: 6 }}>
                       {/* 다운로드 허용 여부는 서버가 판정한다 (문서 참여자 + 사외망·대외비 조건은 403으로 돌아옴) */}
@@ -421,12 +467,11 @@ export const ApprovalPage: React.FC = () => {
           </div>
           <div className="form-grid">
             <div className="field">
-              <label>결재 양식 선택 (관리자 동적 추가 반영)</label>
-              <select value={selectedFormId} onChange={(e) => setSelectedFormId(Number(e.target.value))}>
-                {availableForms.map((f) => (
-                  <option key={f.formId} value={f.formId}>[{f.category}] {f.formName} ({f.workflowType})</option>
-                ))}
-              </select>
+              <label>결재 양식</label>
+              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                <strong>{selectedForm ? `[${selectedForm.category}] ${selectedForm.formName}` : "선택 안 함"}</strong>
+                <button type="button" className="btn btn-sm" onClick={() => setPickerOpen(true)}>{selectedForm ? "양식 변경" : "양식 선택"}</button>
+              </div>
             </div>
             <div className="field">
               <label>보안 등급 (ABAC 통제 기준)</label>
@@ -441,10 +486,19 @@ export const ApprovalPage: React.FC = () => {
             <label>기안 제목</label>
             <input required value={draftTitle} onChange={(e) => setDraftTitle(e.target.value)} placeholder="결재 문서 제목을 입력하세요" />
           </div>
-          <div className="field">
-            <label>기안 내용</label>
-            <textarea value={draftContent} onChange={(e) => setDraftContent(e.target.value)} placeholder="품의 상세 내용을 입력하세요" />
-          </div>
+          {selectedForm && selectedForm.fields.length > 0 ? (
+            <div className="field">
+              <FormFieldsInput defs={selectedForm.fields} values={fieldValues} onChange={setFieldValues} />
+              {selectedForm.notes.length > 0 && (
+                <ul className="form-notes">{selectedForm.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+              )}
+            </div>
+          ) : (
+            <div className="field">
+              <label>기안 내용</label>
+              <textarea value={draftContent} onChange={(e) => setDraftContent(e.target.value)} placeholder="품의 상세 내용을 입력하세요" />
+            </div>
+          )}
 
           <div className="field">
             <label>첨부파일 (최대 10개, 파일당 20MB)</label>
@@ -469,10 +523,6 @@ export const ApprovalPage: React.FC = () => {
             </div>
           </div>
 
-          <label style={{ display: "flex", gap: 6, alignItems: "center", marginBottom: 10 }}>
-            <input type="checkbox" checked={urgent} onChange={(e) => setUrgent(e.target.checked)} />
-            긴급
-          </label>
           <div className="field">
             <label>결재 정보</label>
             <div style={{ border: "1px solid #e2e8f0", borderRadius: 6, padding: 10, fontSize: 12.5 }}>
@@ -485,7 +535,7 @@ export const ApprovalPage: React.FC = () => {
               <button type="button" className="btn btn-sm" style={{ marginTop: 6 }} onClick={() => setLineDialogOpen(true)}>결재선·참조·열람 지정</button>
             </div>
           </div>
-          {lineDialogOpen && (
+          {lineDialogOpen && selectedFormId != null && (
             <ApprovalLineDialog
               org={org}
               formId={selectedFormId}
@@ -499,9 +549,48 @@ export const ApprovalPage: React.FC = () => {
           </p>
           <div style={{ display: "flex", gap: 8 }}>
             <button type="button" className="btn" onClick={() => void saveDraftForm(true)}>임시 저장</button>
-            <button type="submit" className="btn btn-primary">결재 상신</button>
+            <button type="submit" className="btn btn-primary">결재요청</button>
           </div>
         </form>
+      )}
+
+      {pickerOpen && (
+        <FormPickerDialog
+          forms={availableForms}
+          deptLabel={deptLabel}
+          initialFormId={selectedFormId}
+          onPick={pickForm}
+          onClose={() => setPickerOpen(false)}
+        />
+      )}
+
+      {submitOpen && selectedForm && (
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="결재요청">
+          <div className="modal" style={{ width: "min(520px, 94vw)" }}>
+            <div className="card-header">
+              <span className="card-title">결재요청</span>
+              <button type="button" className="btn btn-sm" onClick={() => setSubmitOpen(false)} aria-label="닫기">✕</button>
+            </div>
+            <dl className="submit-dialog">
+              <dt>결재문서명</dt><dd>{selectedForm.formName}</dd>
+              <dt><label htmlFor="draft-opinion">기안의견</label></dt>
+              <dd>
+                <textarea id="draft-opinion" value={opinion} maxLength={1000} onChange={(e) => setOpinion(e.target.value)} placeholder="의견을 작성해 주세요." />
+              </dd>
+              <dt>긴급문서</dt>
+              <dd>
+                <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
+                  <input type="checkbox" checked={urgent} onChange={(e) => setUrgent(e.target.checked)} /> 긴급
+                </label>
+                <div style={{ fontSize: 12, color: "#64748b" }}>결재자의 대기문서 가장 상단에 표시됩니다.</div>
+              </dd>
+            </dl>
+            <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>
+              <button type="button" className="btn btn-primary" onClick={() => void saveDraftForm(false)}>결재요청</button>
+              <button type="button" className="btn" onClick={() => setSubmitOpen(false)}>취소</button>
+            </div>
+          </div>
+        </div>
       )}
 
       {subTab === "sign" && (
