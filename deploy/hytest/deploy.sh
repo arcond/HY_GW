@@ -14,8 +14,14 @@ PUBLIC_URL="https://$PUBLIC_IP:8443/gw"
 BIND_ADDR=127.0.0.1:9443
 BASE_PATH=/gw/
 INTERNAL=https://127.0.0.1:9443
+PORTAL_URL="https://$PUBLIC_IP:8443"
+CA_CERT=/home/$OWNER/projects/hy-gw-ca.crt
 as_owner() { sudo -u "$OWNER" -- "$@"; }
-compose() { docker compose -p hy-gw --env-file "$SECRETS/.env" -f "$APP/infra/docker-compose.yml" -f "$APP/deploy/hytest/docker-compose.hytest.yml" "$@"; }
+# 3단계 SSO 덧씌움 파일은 그 파일이 있는 릴리스에서만 쓴다 (교체 전 이전 릴리스로 백업할 때 포함)
+compose() {
+  local sso=(); [ -f "$APP/deploy/hytest/docker-compose.portal-sso.yml" ] && sso=(-f "$APP/deploy/hytest/docker-compose.portal-sso.yml")
+  docker compose -p hy-gw --env-file "$SECRETS/.env" -f "$APP/infra/docker-compose.yml" -f "$APP/deploy/hytest/docker-compose.hytest.yml" "${sso[@]}" "$@"
+}
 
 [ "$(id -u)" -eq 0 ] || { echo "sudo로 실행하세요." >&2; exit 1; }
 
@@ -47,6 +53,14 @@ set_env() {
 set_env GW_PUBLIC_URL "$PUBLIC_URL"
 set_env GW_BIND_ADDR "$BIND_ADDR"
 set_env GW_BASE_PATH "$BASE_PATH"
+# 3단계 SSO: 포털 OIDC 클라이언트 비밀값 (처음 한 번 생성, 출력하지 않음). 포털은 이 파일을, Keycloak은 .env 값을 읽는다
+if [ ! -s "$SECRETS/portal-oidc-client-secret" ]; then
+  as_owner bash -c 'umask 077; openssl rand -hex 32 > "'"$SECRETS"'/portal-oidc-client-secret"'
+  echo "새 포털 OIDC 클라이언트 비밀값 생성 (값은 출력하지 않음)"
+fi
+set_env PORTAL_OIDC_CLIENT_SECRET "$(cat "$SECRETS/portal-oidc-client-secret")"
+set_env GW_PORTAL_URL "$PORTAL_URL"
+set_env GW_CA_CERT "$CA_CERT"
 chown "$OWNER:$OWNER" "$SECRETS/.env"; chmod 600 "$SECRETS/.env"
 # TLS: 사설 CA 발급 + 매일 확인해 만료 30일 전 자동 갱신 (systemd 타이머)
 install -m 755 -o root -g root "$STAGE/tls-renew.sh" /usr/local/sbin/hy-gw-tls-renew
@@ -125,7 +139,12 @@ if [ -d "$APP" ]; then rm -rf "$APP.prev"; mv "$APP" "$APP.prev"; fi
 as_owner mkdir -p "$APP"
 as_owner tar -xzf "$STAGE/hy-gw.tar.gz" -C "$APP"
 as_owner mkdir -p "$APP/infra/keycloak-hytest"
-sed "s#http://localhost:5173#$PUBLIC_URL#g" "$APP/infra/keycloak/realm-groupware.json" | as_owner tee "$APP/infra/keycloak-hytest/realm-groupware.json" >/dev/null
+# redirect URI를 공개 주소로 + 포털 OIDC IdP("portal") 추가. 내용이 바뀌면 GW_REALM_SHA 가 바뀌어 Keycloak을 다시 만든다
+sed "s#http://localhost:5173#$PUBLIC_URL#g" "$APP/infra/keycloak/realm-groupware.json" \
+  | python3 "$APP/deploy/hytest/keycloak-portal-idp.py" "$PORTAL_URL" \
+  | as_owner tee "$APP/infra/keycloak-hytest/realm-groupware.json" >/dev/null
+set_env GW_REALM_SHA "$(sha256sum "$APP/infra/keycloak-hytest/realm-groupware.json" | cut -c1-16)"
+chown "$OWNER:$OWNER" "$SECRETS/.env"; chmod 600 "$SECRETS/.env"
 
 echo "== 6. 빌드·기동 (처음에는 이미지·의존성 내려받기로 수 분 걸림)"
 compose up -d --build --remove-orphans
@@ -145,6 +164,13 @@ echo "관리 콘솔 차단: $(curl -sk -o /dev/null -w '%{http_code}' "$INTERNAL
 echo "9443 외부 리스너: $(ss -ltn "( sport = :9443 )" | grep -c "$PUBLIC_IP:9443") (0 기대: 루프백만)"
 echo "8443 포털: $(curl -sk -o /dev/null -w '%{http_code}' "https://$PUBLIC_IP:8443/api/auth-status")  8000 리스너: $(ss -ltn '( sport = :8000 )' | grep -c LISTEN)"
 echo "8443 /gw 경유(점검 입구 8444, 사설 CA 검증): $(curl -s -o /dev/null -w '%{http_code}' --cacert "/home/$OWNER/projects/hy-gw-ca.crt" --connect-to "$PUBLIC_IP:8443:127.0.0.1:8444" "$PUBLIC_URL/bff/v1/health") (입구 전환 뒤 200)"
+# 3단계 SSO: Keycloak → 포털 8443 연결, 그룹웨어 로그인이 포털 인가로 가는지 (로그인은 하지 않음)
+echo "Keycloak→포털 8443 연결: $(compose exec -T keycloak bash -c 'exec 3<>/dev/tcp/'"$PUBLIC_IP"'/8443 && echo 가능' 2>/dev/null || echo 불가)"
+echo "포털 OIDC 서명키(jwks): $(curl -s -o /dev/null -w '%{http_code}' --cacert "$CA_CERT" "$PORTAL_URL/oidc/jwks") (200 기대: 포털 OIDC 배포 뒤)"
+via8444=(-s --cacert "$CA_CERT" --connect-to "$PUBLIC_IP:8443:127.0.0.1:8444" -o /dev/null -w '%{redirect_url}')
+kc_url=$(curl "${via8444[@]}" "$PUBLIC_URL/oauth2/authorization/keycloak" || true)
+sso_url=$( [ -n "$kc_url" ] && curl "${via8444[@]}" "$kc_url" || true)
+echo "그룹웨어 로그인 → ${sso_url%%\?*} ($PORTAL_URL/oidc/authorize 기대)"
 systemctl list-timers hy-gw-tls-renew.timer hy-gw-db-backup.timer hy-gw-erp-sync.timer --no-pager | sed -n 1,4p
 echo "== 7b. ERP 동기화 스키마(11, 재실행 가능) 적용 + 시험 실행(반영 안 함)"
 for f in 11_erp_directory_sync.sql 12_personal_approval_lines.sql; do

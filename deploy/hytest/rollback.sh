@@ -7,7 +7,10 @@ set -euo pipefail
 OWNER=hy0000
 APP=/home/$OWNER/projects/hy-gw
 SECRETS=/home/$OWNER/projects/hy-gw-secrets
-compose() { docker compose -p hy-gw --env-file "$SECRETS/.env" -f "$1/infra/docker-compose.yml" -f "$1/deploy/hytest/docker-compose.hytest.yml" "${@:2}"; }
+compose() {
+  local sso=(); [ -f "$1/deploy/hytest/docker-compose.portal-sso.yml" ] && sso=(-f "$1/deploy/hytest/docker-compose.portal-sso.yml")
+  docker compose -p hy-gw --env-file "$SECRETS/.env" -f "$1/infra/docker-compose.yml" -f "$1/deploy/hytest/docker-compose.hytest.yml" "${sso[@]}" "${@:2}"
+}
 
 [ "$(id -u)" -eq 0 ] || { echo "sudo로 실행하세요." >&2; exit 1; }
 

@@ -40,7 +40,7 @@ status() {
 login() {
   local jar="$W/$1.jar" action
   touch "$jar"
-  action=$(curl -sk -c "$jar" -b "$jar" -L "$U/oauth2/authorization/keycloak" | "$PY" -c '
+  action=$(curl -sk -c "$jar" -b "$jar" -L "$U/oauth2/authorization/keycloak?direct=1" | "$PY" -c '
 import sys, re, html
 s = sys.stdin.read()
 f = re.search(r"<form[^>]*kc-form-login[^>]*>", s)
