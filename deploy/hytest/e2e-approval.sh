@@ -4,6 +4,7 @@
 #   로컬: GW_E2E_URL=http://localhost:5173 GW_E2E_ENV=infra/.env bash deploy/hytest/e2e-approval.sh
 # 흐름: staff.kr 임시 저장(긴급·열람자 ceo.kr) → 첨부 → 상신 → admin.kr 승인 → 문서함·PDF·첨부·열람자·타 법인 차단 확인
 # 남기는 것: 휴가 신청서 1건과 첨부 1개 (지우지 않는다)
+# hytest 에는 데모 계정이 없다(2026-12-04, 포털 ERP 로그인만). 그래서 hytest 에서는 로그인 단계에서 실패하고, 같은 흐름은 CI hytest-e2e 가 검증한다.
 set -uo pipefail
 
 U=${GW_E2E_URL:-https://192.168.7.200:8443/gw}
