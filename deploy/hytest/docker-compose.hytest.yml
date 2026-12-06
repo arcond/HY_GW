@@ -7,6 +7,9 @@ name: hy-gw
 
 services:
   postgres:
+    environment:
+      # infra/db/14_keycloak_db.sh 가 Keycloak 전용 DB·계정을 만들 때 쓴다
+      KEYCLOAK_DB_PASSWORD: "${KEYCLOAK_DB_PASSWORD:?KEYCLOAK_DB_PASSWORD 필요}"
     ports: !reset []
     volumes:
       - gw-pgdata:/var/lib/postgresql/data
@@ -22,10 +25,22 @@ services:
     restart: unless-stopped
 
   keycloak:
+    # 운영 모드: dev 모드(H2, 캐시 꺼짐) 대신 PostgreSQL. TLS는 앞단 nginx가 끝내므로 컨테이너 안은 http.
+    # realm 은 DB에 이미 있으면 다시 가져오지 않는다. 파일이 바뀌면 deploy.sh 가 import --override 로 덮어쓴다.
+    # shortcut: 매 기동 때 빌드 단계를 다시 돈다(수십 초), 기동 시간이 문제 되면 kc.sh build 한 이미지 + --optimized
+    command: start --import-realm
     environment:
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://postgres:5432/keycloak
+      KC_DB_USERNAME: keycloak
+      KC_DB_PASSWORD: "${KEYCLOAK_DB_PASSWORD:?KEYCLOAK_DB_PASSWORD 필요}"
+      KC_HTTP_ENABLED: "true"
       KC_HOSTNAME: "${GW_PUBLIC_URL:-https://192.168.7.200:9443}/auth"
       KC_HTTP_RELATIVE_PATH: /auth
       KC_PROXY_HEADERS: xforwarded
+    depends_on:
+      postgres:
+        condition: service_healthy
     ports: !reset []
     volumes: !override
       # deploy.sh가 redirect URI를 공개 주소로 바꾼 realm 파일

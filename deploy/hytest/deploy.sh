@@ -50,6 +50,8 @@ fi
 set_env() {
   if grep -q "^$1=" "$SECRETS/.env"; then sed -i "s#^$1=.*#$1=$2#" "$SECRETS/.env"; else echo "$1=$2" >> "$SECRETS/.env"; fi
 }
+# Keycloak 운영 모드(PostgreSQL) DB 비밀번호: 없으면 한 번 만든다 (출력하지 않음)
+grep -q '^KEYCLOAK_DB_PASSWORD=' "$SECRETS/.env" || echo "KEYCLOAK_DB_PASSWORD=$(openssl rand -hex 24)" >> "$SECRETS/.env"
 set_env GW_PUBLIC_URL "$PUBLIC_URL"
 set_env GW_BIND_ADDR "$BIND_ADDR"
 set_env GW_BASE_PATH "$BASE_PATH"
@@ -143,10 +145,22 @@ as_owner mkdir -p "$APP/infra/keycloak-hytest"
 sed "s#http://localhost:5173#$PUBLIC_URL#g" "$APP/infra/keycloak/realm-groupware.json" \
   | python3 "$APP/deploy/hytest/keycloak-portal-idp.py" "$PORTAL_URL" \
   | as_owner tee "$APP/infra/keycloak-hytest/realm-groupware.json" >/dev/null
-set_env GW_REALM_SHA "$(sha256sum "$APP/infra/keycloak-hytest/realm-groupware.json" | cut -c1-16)"
+old_realm_sha=$(sed -n 's/^GW_REALM_SHA=//p' "$SECRETS/.env")
+realm_sha=$(sha256sum "$APP/infra/keycloak-hytest/realm-groupware.json" | cut -c1-16)
+set_env GW_REALM_SHA "$realm_sha"
 chown "$OWNER:$OWNER" "$SECRETS/.env"; chmod 600 "$SECRETS/.env"
 
 echo "== 6. 빌드·기동 (처음에는 이미지·의존성 내려받기로 수 분 걸림)"
+# Keycloak 은 PostgreSQL(keycloak DB)에 저장한다: DB·계정을 먼저 만든다 (재실행 가능, 스크립트는 표준입력으로 넘김)
+compose up -d --wait postgres
+compose exec -T postgres sh < "$APP/infra/db/14_keycloak_db.sh"
+# DB 에 realm 이 이미 있으면 기동 때 다시 가져오지 않으므로, realm 파일이 바뀐 배포에서만 덮어쓴다
+# (Keycloak 사용자는 다음 포털 로그인 때 다시 만들어진다. 그룹웨어 사용자는 ERP 사번으로 이어지므로 영향 없음)
+if [ "$old_realm_sha" != "$realm_sha" ]; then
+  echo "realm 파일 변경: Keycloak realm 덮어쓰기"
+  compose stop keycloak
+  compose run --rm --no-deps keycloak import --dir /opt/keycloak/data/import --override true
+fi
 compose up -d --build --remove-orphans
 # gw-web nginx는 backend·keycloak 주소를 시작할 때만 찾는다. 둘만 다시 만들어지면 옛 주소(서로 뒤바뀔 수 있음)로 보내므로 항상 재시작한다
 compose restart web
