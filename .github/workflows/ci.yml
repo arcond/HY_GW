@@ -80,7 +80,7 @@ jobs:
         run: |
           d="$RUNNER_TEMP/gw"; mkdir -p "$d/tls" "$d/front"
           {
-            for k in GW_DB_OWNER_PASSWORD GW_APP_DB_PASSWORD KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_CLIENT_SECRET GW_DEMO_USER_PASSWORD; do
+            for k in GW_DB_OWNER_PASSWORD GW_APP_DB_PASSWORD KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_CLIENT_SECRET GW_DEMO_USER_PASSWORD KEYCLOAK_DB_PASSWORD; do
               echo "$k=$(openssl rand -hex 24)"
             done
             echo "GW_PUBLIC_URL=$GW"
@@ -132,6 +132,30 @@ jobs:
           test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:9443/bff/v1/health)" = 200
       - name: Approval E2E (through /gw)
         run: GW_E2E_URL="$GW" GW_E2E_CONNECT_TO=localhost:8443:127.0.0.1:8444 GW_E2E_ENV="$RUNNER_TEMP/gw/.env" bash deploy/hytest/e2e-approval.sh
+      - name: Keycloak on PostgreSQL (survives recreate, realm override import like deploy.sh)
+        run: |
+          set -x
+          c() { docker compose -p hy-gw --env-file "$RUNNER_TEMP/gw/.env" -f infra/docker-compose.yml -f deploy/hytest/docker-compose.hytest.yml "$@"; }
+          q() { docker exec gw-postgres psql -U gw_owner -d keycloak -tAc "$1"; }
+          users_sql="select count(*) from user_entity u join realm r on r.id = u.realm_id where r.name = 'global-groupware'"
+          wait_oidc() {
+            c restart web
+            for _ in $(seq 1 48); do
+              [ "$(curl -sk $INNER -o /dev/null -w '%{http_code}' "$GW/auth/realms/global-groupware/.well-known/openid-configuration")" = 200 ] && return 0
+              sleep 5
+            done
+            return 1
+          }
+          test "$(q "select count(*) from realm where name = 'global-groupware'")" = 1
+          users=$(q "$users_sql"); test "$users" -gt 0
+          c up -d --force-recreate --no-deps keycloak && wait_oidc
+          test "$(q "$users_sql")" = "$users"
+          c stop keycloak
+          c run --rm --no-deps keycloak import --dir /opt/keycloak/data/import --override true
+          c up -d keycloak && wait_oidc
+          test "$(q "select count(*) from realm where name = 'global-groupware'")" = 1
+          # keycloak 계정은 그룹웨어 테이블을 읽을 수 없다
+          if docker exec gw-postgres psql -U keycloak -d groupware -tAc 'select 1 from approval_form_templates limit 1'; then exit 1; fi
       - name: Container logs on failure
         if: failure()
         run: |
