@@ -238,3 +238,20 @@ body {
 .designer-error { color: #dc2626; font-size: 12.5px; margin-top: 6px; }
 .form-notes { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: var(--text-secondary); }
 
+/* 전자결재: 왼쪽 문서함 메뉴 + 문서 목록 표 (운영 그룹웨어 배치) */
+.appr-layout { display: grid; grid-template-columns: 210px minmax(0, 1fr); gap: 18px; align-items: start; }
+.appr-nav { background: var(--bg-surface); border: 1px solid var(--border-color); border-radius: var(--radius); padding: 12px; display: flex; flex-direction: column; position: sticky; top: 12px; }
+.appr-nav-section { display: flex; flex-direction: column; }
+.appr-new { width: 100%; padding: 10px; font-weight: 600; margin-bottom: 4px; }
+.appr-nav-group { font-size: 12.5px; font-weight: 700; color: var(--text-primary); margin: 12px 0 4px; }
+.appr-nav-item { display: flex; justify-content: space-between; text-align: left; background: none; border: 0; border-radius: 6px; padding: 6px 8px 6px 14px; font-size: 13px; color: var(--text-secondary); cursor: pointer; }
+.appr-nav-item:hover { background: #f1f5f9; }
+.appr-nav-item.active { background: #eff6ff; color: var(--primary); font-weight: 600; }
+.appr-nav-count { color: var(--primary); font-size: 12px; font-weight: 600; }
+.appr-table td { white-space: nowrap; font-size: 13px; }
+.appr-table td.appr-title { white-space: normal; }
+.appr-sort, .appr-link { background: none; border: 0; padding: 0; font: inherit; color: inherit; cursor: pointer; text-align: left; }
+.appr-link:hover { color: var(--primary); text-decoration: underline; }
+.appr-unread .appr-link { font-weight: 700; }
+.appr-pager { display: flex; justify-content: center; gap: 4px; margin-top: 14px; }
+@media (max-width: 900px) { .appr-layout { grid-template-columns: 1fr; } .appr-nav { position: static; } }
