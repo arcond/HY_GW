@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ApprovalBox, ApprovalDocument, ApprovalStep, FormFieldValues, OrgTree, SecurityLevel, useGroupware,
+  ApprovalBox, ApprovalComment, ApprovalDocument, ApprovalStep, FormFieldValues, OrgTree, SecurityLevel, useGroupware,
 } from "../context/GroupwareContext";
 import { ApprovalLineDialog, ApprovalLineValue, LINE_TYPE_LABEL, memberLabel } from "../components/ApprovalLineDialog";
 import { FormPickerDialog } from "../components/FormPickerDialog";
@@ -55,6 +55,7 @@ export const ApprovalPage: React.FC = () => {
     forms, draftDocument, updateDraft, discardDraft, decideDocument, downloadApprovalPdf,
     uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment,
     approvalCounts, loadApprovalBox, loadOrg, loadDefaultLine, markReferenceRead,
+    loadApprovalComments, addApprovalComment, deleteApprovalComment,
     signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
   } = useGroupware();
 
@@ -69,8 +70,12 @@ export const ApprovalPage: React.FC = () => {
   const [sort, setSort] = useState<{ col: SortCol; desc: boolean }>({ col: "created", desc: true });
   const [pageSize, setPageSize] = useState(20);
   const [page, setPage] = useState(0);
-  const [sideTab, setSideTab] = useState<"line" | "info">("line");
+  const [sideTab, setSideTab] = useState<"line" | "ref" | "info">("line");
   const [decisionComment, setDecisionComment] = useState("");
+  const [decisionError, setDecisionError] = useState("");
+  const decisionInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const [comments, setComments] = useState<ApprovalComment[]>([]);
+  const [commentText, setCommentText] = useState("");
 
   // 기안 작성 폼 상태 (결재선은 양식 기본값에서 시작해 기안자가 결재 정보 창에서 바꾼다)
   const availableForms = forms.filter((f) => f.companyCode === "ALL" || f.companyCode === activeCompany);
@@ -134,6 +139,13 @@ export const ApprovalPage: React.FC = () => {
   useEffect(() => {
     if (selectedDoc && myUnreadReference) void markReferenceRead(selectedDoc.docId);
   }, [selectedDoc?.docId, myUnreadReference, markReferenceRead]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // 문서를 바꾸면 입력·댓글을 비우고, 상신된 문서면 댓글을 불러온다
+  const commentsOn = !!selectedDoc && selectedDoc.status !== "DRAFT" && !selectedDoc.masked;
+  useEffect(() => {
+    setDecisionComment(""); setDecisionError(""); setCommentText(""); setComments([]);
+    if (commentsOn && selectedDoc) loadApprovalComments(selectedDoc.docId).then(setComments).catch(() => setComments([]));
+  }, [selectedDoc?.docId, commentsOn, loadApprovalComments]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const resetCompose = () => {
     setEditingDocId(null);
@@ -255,8 +267,33 @@ export const ApprovalPage: React.FC = () => {
 
   const decide = async (action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY") => {
     if (!selectedDoc) return;
-    await decideDocument(selectedDoc.docId, action, decisionComment);
-    setDecisionComment("");
+    if (action === "REJECT" && !decisionComment.trim()) {
+      setDecisionError(`${currentStep?.stepType === "AGREEMENT" ? "반대" : "반려"} 사유를 입력하세요.`);
+      decisionInputRef.current?.focus();
+      return;
+    }
+    setDecisionError("");
+    if (await decideDocument(selectedDoc.docId, action, decisionComment.trim())) setDecisionComment("");
+  };
+
+  const postComment = async () => {
+    if (!selectedDoc || !commentText.trim()) return;
+    try {
+      setComments(await addApprovalComment(selectedDoc.docId, commentText.trim()));
+      setCommentText("");
+    } catch (e) {
+      alert(`댓글을 등록하지 못했습니다: ${e instanceof Error ? e.message : String(e)}`);
+    }
+  };
+
+  const removeComment = async (c: ApprovalComment) => {
+    if (!selectedDoc || !confirm("이 댓글을 삭제하시겠습니까?")) return;
+    try {
+      await deleteApprovalComment(c.commentId);
+      setComments(await loadApprovalComments(selectedDoc.docId));
+    } catch (e) {
+      alert(`댓글을 삭제하지 못했습니다: ${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   const handlePdfExport = () => {
@@ -522,8 +559,11 @@ export const ApprovalPage: React.FC = () => {
                   {selectedDoc.status === "IN_PROGRESS" && box === "TODO" && currentStep && (
                     <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: 14, marginTop: 14 }}>
                       <div className="field">
-                        <label>{currentStep.stepType === "AGREEMENT" ? "합의 의견" : "결재 의견"}</label>
-                        <input value={decisionComment} onChange={(e) => setDecisionComment(e.target.value)} placeholder="의견을 입력하세요" />
+                        <label htmlFor="decision-comment">{currentStep.stepType === "AGREEMENT" ? "합의 의견" : "결재 의견"} <small>({currentStep.stepType === "AGREEMENT" ? "반대" : "반려"}할 때는 사유 필수)</small></label>
+                        <textarea id="decision-comment" ref={decisionInputRef} rows={2} value={decisionComment}
+                          onChange={(e) => { setDecisionComment(e.target.value); setDecisionError(""); }}
+                          placeholder="의견 또는 반려 사유를 입력하세요" aria-invalid={!!decisionError} />
+                        {decisionError && <div role="alert" className="field-error">{decisionError}</div>}
                       </div>
                       <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
                         {currentStep.stepType === "AGREEMENT" ? (
@@ -547,14 +587,54 @@ export const ApprovalPage: React.FC = () => {
                       </div>
                     </div>
                   )}
+
+                  {commentsOn && (
+                    <section className="appr-comments" aria-label="댓글">
+                      <h4>댓글 {comments.length}</h4>
+                      {comments.length === 0 && <p className="appr-side-empty">아직 댓글이 없습니다.</p>}
+                      <ul>
+                        {comments.map((c) => (
+                          <li key={c.commentId} className="appr-comment">
+                            <div className="appr-comment-head">
+                              <strong>{c.authorName} {c.authorTitle}</strong>
+                              <small>{formatUtcToLocal(c.createdAtUtc)}</small>
+                              {c.mine && <button type="button" className="btn btn-sm" onClick={() => void removeComment(c)}>삭제</button>}
+                            </div>
+                            <p>{c.body}</p>
+                          </li>
+                        ))}
+                      </ul>
+                      <div className="appr-comment-form">
+                        <textarea aria-label="댓글 입력" rows={2} maxLength={2000} value={commentText}
+                          onChange={(e) => setCommentText(e.target.value)} placeholder="댓글을 입력하세요" />
+                        <button type="button" className="btn btn-primary" disabled={!commentText.trim()} onClick={() => void postComment()}>등록</button>
+                      </div>
+                    </section>
+                  )}
                   </div>
 
                   <aside className="appr-side" aria-label="결재선과 문서 정보">
                     <div className="tabs">
                       <button type="button" className={`tab-btn ${sideTab === "line" ? "active" : ""}`} onClick={() => setSideTab("line")}>결재선</button>
+                      <button type="button" className={`tab-btn ${sideTab === "ref" ? "active" : ""}`} onClick={() => setSideTab("ref")}>참조/열람 {referenceSteps.length}</button>
                       <button type="button" className={`tab-btn ${sideTab === "info" ? "active" : ""}`} onClick={() => setSideTab("info")}>문서정보</button>
                     </div>
-                    {sideTab === "line" ? (
+                    {sideTab === "ref" ? (
+                      referenceSteps.length === 0 ? <p className="appr-side-empty">참조·열람자가 없습니다.</p> : (
+                        <ol className="appr-side-line">
+                          {referenceSteps.map((x) => (
+                            <li key={`${x.stepType}-${x.stepOrder}-${x.approverId}`}>
+                              <strong>{x.approverName} {x.approverTitle}</strong>
+                              {x.approverDept && <small>{x.approverDept}</small>}
+                              <small>
+                                {STEP_TYPE_LABEL[x.stepType]} <span className={`badge ${statusBadge(x.decisionStatus)}`}>{STATUS_LABEL[x.decisionStatus] ?? x.decisionStatus}</span>
+                                {x.decidedAtUtc && ` | ${formatUtcToLocal(x.decidedAtUtc)}`}
+                              </small>
+                            </li>
+                          ))}
+                        </ol>
+                      )
+                    ) : sideTab === "line" ? (
                       <ol className="appr-side-line">
                         <li>
                           <strong>{selectedDoc.drafterName} {selectedDoc.drafterTitle}</strong>
@@ -562,16 +642,19 @@ export const ApprovalPage: React.FC = () => {
                           <small>기안 {selectedDoc.status === "DRAFT" ? "작성 중" : "상신"} | {formatUtcToLocal(selectedDoc.createdAtUtc)}</small>
                           {selectedDoc.opinion && <q>{selectedDoc.opinion}</q>}
                         </li>
-                        {[...orderedSteps, ...referenceSteps].map((x) => (
-                          <li key={`${x.stepType}-${x.stepOrder}-${x.approverId}`} className={selectedDoc.status === "IN_PROGRESS" && !isRefStep(x) && selectedDoc.currentStepOrder === x.stepOrder ? "current" : undefined}>
+                        {orderedSteps.map((x) => (
+                          <li key={`${x.stepType}-${x.stepOrder}-${x.approverId}`} className={selectedDoc.status === "IN_PROGRESS" && selectedDoc.currentStepOrder === x.stepOrder ? "current" : undefined}>
                             <strong>{x.approverName} {x.approverTitle}</strong>
+                            {x.decisionStatus === "REJECTED" && x.comment && (
+                              <div className="appr-reject-reason">{x.stepType === "AGREEMENT" ? "반대" : "반려"} 사유: {x.comment}</div>
+                            )}
                             {x.approverDept && <small>{x.approverDept}</small>}
                             <small>
                               {STEP_TYPE_LABEL[x.stepType]} <span className={`badge ${statusBadge(x.decisionStatus)}`}>{STATUS_LABEL[x.decisionStatus] ?? x.decisionStatus}</span>
                               {x.decidedAtUtc && ` | ${formatUtcToLocal(x.decidedAtUtc)}`}
                             </small>
                             {x.actedBy && <small>대결: {x.actedBy}</small>}
-                            {x.comment && <q>{x.comment}</q>}
+                            {x.comment && x.decisionStatus !== "REJECTED" && <q>{x.comment}</q>}
                           </li>
                         ))}
                       </ol>

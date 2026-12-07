@@ -155,7 +155,9 @@ class ApprovalLineEditorIT {
     }
 
     private JsonNode decide(long docId, String type, RequestPostProcessor who, int expected) throws Exception {
-        return json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", type)).with(internal(who)), expected);
+        // 반려·반대는 사유가 필요하다
+        Map<String, Object> body = "REJECT".equals(type) ? Map.of("decisionType", type, "comment", "사유") : Map.of("decisionType", type);
+        return json(postJson("/approvals/documents/" + docId + "/decision", body).with(internal(who)), expected);
     }
 
     private static Map<String, String> e(String type, String userId) {
@@ -525,5 +527,37 @@ class ApprovalLineEditorIT {
         JsonNode payload = om.readTree(myDoc(docId).get("payload_json").asText());
         assertThat(payload.at("/fields/card/0/0").asText()).isEqualTo("홍길동");
         assertThat(payload.at("/fieldDefs/0/type").asText()).isEqualTo("grid");
+    }
+
+    // ---------------------------------------------------------------- 12. 댓글·반려 사유
+
+    @Test @Order(12)
+    void 문서_관여자만_댓글을_쓰고_본인것만_지우며_반려는_사유가_필요하다() throws Exception {
+        long docId = submit(List.of(e("APPROVAL", "admin.kr")), null);
+        String path = "/approvals/documents/" + docId + "/comments";
+
+        json(postJson(path, Map.of("body", "확인 부탁드립니다")).with(internal(staffKr())), 200);
+        JsonNode list = json(postJson(path, Map.of("body", "검토 중입니다")).with(internal(adminKr())), 200);
+        assertThat(list).hasSize(2);
+        assertThat(list.get(0).get("author_name").asText()).isEqualTo("박사원");
+        assertThat(list.get(1).get("mine").asBoolean()).isTrue();
+        json(postJson(path, Map.of("body", "   ")).with(internal(staffKr())), 400);
+        // 결재선 밖 사람은 읽지도 쓰지도 못한다
+        json(get("/bff/v1" + path).with(internal(ceoKr())), 403);
+        json(postJson(path, Map.of("body", "x")).with(internal(ceoKr())), 403);
+        // 남의 댓글은 못 지우고 내 댓글은 지운다
+        long adminComment = list.get(1).get("comment_id").asLong();
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/bff/v1/approvals/comments/" + adminComment)
+            .with(csrf()).with(internal(staffKr()))).andExpect(status().isNotFound());
+        mvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete("/bff/v1/approvals/comments/" + adminComment)
+            .with(csrf()).with(internal(adminKr()))).andExpect(status().isOk());
+        assertThat(json(get("/bff/v1" + path).with(internal(staffKr())), 200)).hasSize(1);
+
+        // 반려는 사유 없이 거부되고, 사유는 결재선 단계에 남는다
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "REJECT", "comment", " ")).with(internal(adminKr())), 400);
+        json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "REJECT", "comment", "일정 조정 필요")).with(internal(adminKr())), 200);
+        JsonNode step = myDoc(docId).get("steps").get(0);
+        assertThat(step.get("decision_status").asText()).isEqualTo("REJECTED");
+        assertThat(step.get("comment").asText()).isEqualTo("일정 조정 필요");
     }
 }

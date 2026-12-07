@@ -188,8 +188,8 @@ kc_url=$(curl "${via8444[@]}" "$PUBLIC_URL/oauth2/authorization/keycloak" || tru
 sso_url=$( [ -n "$kc_url" ] && curl "${via8444[@]}" "$kc_url" || true)
 echo "그룹웨어 로그인 → ${sso_url%%\?*} ($PORTAL_URL/oidc/authorize 기대)"
 systemctl list-timers hy-gw-tls-renew.timer hy-gw-db-backup.timer hy-gw-erp-sync.timer --no-pager | sed -n 1,4p
-echo "== 7b. DB 추가 스키마(11~16, 재실행 가능) 적용 + 시험 실행(반영 안 함)"
-for f in 11_erp_directory_sync.sql 12_personal_approval_lines.sql 13_approval_form_catalog.sql 15_approval_form_designer.sql 16_org_directory.sql; do
+echo "== 7b. DB 추가 스키마(11~17, 재실행 가능) 적용 + 시험 실행(반영 안 함)"
+for f in 11_erp_directory_sync.sql 12_personal_approval_lines.sql 13_approval_form_catalog.sql 15_approval_form_designer.sql 16_org_directory.sql 17_approval_comments.sql; do
   compose exec -T postgres psql -U gw_owner -d groupware -v ON_ERROR_STOP=1 -q < "$APP/infra/db/$f"
 done
 /usr/local/sbin/hy-gw-erp-sync --dry-run || echo "ERP 동기화 시험 실행 실패 (그룹웨어 배포는 정상). 확인: sudo hy-gw-erp-sync --dry-run" >&2

@@ -632,6 +632,10 @@ public class ApprovalController {
             }
         }
 
+        // 반려·반대는 사유가 있어야 한다 (결재선에 이름 아래 표시, 기안자 알림 메일에 포함)
+        if ("REJECT".equals(action) && comment.isBlank()) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, isAgreement ? "반대 사유를 입력하세요." : "반려 사유를 입력하세요.");
+        }
         String stepStatus = switch (action) {
             case "REJECT" -> isAgreement ? "DISAGREED" : "REJECTED";
             case "ARBITRARY" -> "ARBITRARY_APPROVED";
