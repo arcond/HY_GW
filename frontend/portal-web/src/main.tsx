@@ -7,6 +7,7 @@ import { ApprovalPage } from "./pages/ApprovalPage";
 import { BoardPage } from "./pages/BoardPage";
 import { MailPage } from "./pages/MailPage";
 import { AdminPage } from "./pages/AdminPage";
+import { OrgChartDialog } from "./components/OrgChartDialog";
 
 const COMPANY_LABELS: Record<string, string> = {
   KR: "한국 본사 (KR)",
@@ -24,6 +25,7 @@ const PortalApp: React.FC = () => {
   } = useGroupware();
 
   const [activeTab, setActiveTab] = useState<string>("dashboard");
+  const [orgOpen, setOrgOpen] = useState(false);
 
   // 내 차례인 결재·합의 건수 (서버 문서함 기준)
   const pendingCount = approvalCounts.todo;
@@ -70,6 +72,9 @@ const PortalApp: React.FC = () => {
             </>
           )}
         </nav>
+        <div className="sidebar-org">
+          <button className="nav-btn" onClick={() => setOrgOpen(true)}><span>조직도</span></button>
+        </div>
         <div className="sidebar-footer">
           IdP: Keycloak (OIDC / SAML)<br />
           AuthZ: Hybrid RBAC + ABAC<br />
@@ -119,6 +124,7 @@ const PortalApp: React.FC = () => {
           {activeTab === "admin" && <AdminPage />}
         </main>
       </div>
+      {orgOpen && <OrgChartDialog onClose={() => setOrgOpen(false)} />}
     </div>
   );
 };

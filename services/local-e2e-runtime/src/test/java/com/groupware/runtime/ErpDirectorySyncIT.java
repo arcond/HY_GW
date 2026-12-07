@@ -315,4 +315,44 @@ class ErpDirectorySyncIT {
             assertThatThrownBy(ps::executeQuery).isInstanceOf(SQLException.class).hasMessageContaining("permission denied");
         }
     }
+
+    @Test @Order(9)
+    void 조직도는_ERP_본사와_명부의_해외사업장을_합치고_연락처는_이름과_부서가_맞을_때만_붙인다() throws Exception {
+        String dir = om.writeValueAsString(Map.of(
+            "departments", List.of(
+                Map.of("id", "CSV-1", "name", "ERP-A1 name", "order", 0),
+                Map.of("id", "CSV-2", "name", "ERP-ROOT name", "order", 1),
+                Map.of("id", "CSV-3", "name", "ERP-A name", "order", 2),
+                Map.of("id", "CSV-9", "name", "해외(사업장)", "order", 3, "show", true)),
+            "people", List.of(
+                Map.of("id", "CSV-p1", "dept", "CSV-3", "name", "E200 name", "email", "e200@corp.test", "ext", "1234", "order", 5),
+                Map.of("id", "CSV-p2", "dept", "CSV-2", "name", "E900 name", "ext", "1", "order", 6),
+                Map.of("id", "CSV-p3", "dept", "CSV-2", "name", "E900 name", "ext", "2", "order", 7),
+                Map.of("id", "CSV-p9", "dept", "CSV-9", "name", "해외 직원", "title", "Staff", "mobile", "+00-1", "order", 9))));
+        try (Connection c = ownerConnection(); PreparedStatement ps = c.prepareStatement("SELECT gw_import_org_directory(?::jsonb)")) {
+            ps.setString(1, dir);
+            ps.executeQuery();
+        }
+
+        JsonNode chart = json(get("/bff/v1/org/chart").with(user("E200", "EMPLOYEE")), 200);
+        List<String> depts = new ArrayList<>();
+        chart.get("departments").forEach(d -> depts.add(d.get("dept_id").asText()));
+        // ERP 부서는 명부 순서(이름이 같은 부서), 맞는 이름이 없으면 뒤로. 표시 전용 사업장은 끝에. 시드 부서는 없다.
+        assertThat(depts).containsExactly("ERP-A1", "ERP-ROOT", "ERP-A", "CSV-9");
+
+        Map<String, JsonNode> people = new HashMap<>();
+        chart.get("people").forEach(p -> people.put(p.get("id").asText(), p));
+        assertThat(people.keySet()).containsExactlyInAnyOrder("E200", "E900", "CSV-p9");
+        assertThat(people.get("E200").get("ext").asText()).isEqualTo("1234");
+        assertThat(people.get("E200").get("email").asText()).isEqualTo("e200@corp.test"); // ERP 주소가 자리표시라 명부 주소
+        assertThat(people.get("E900").get("ext").isNull()).isTrue(); // 같은 부서에 동명이인 → 붙이지 않음
+        assertThat(people.get("CSV-p9").get("dept_id").asText()).isEqualTo("CSV-9");
+        assertThat(people.get("CSV-p9").get("emp_no").isNull()).isTrue();
+
+        try (Connection c = DriverManager.getConnection(POSTGRES.getJdbcUrl(), "gw_app", APP_DB_PASSWORD);
+             PreparedStatement ps = c.prepareStatement("SELECT gw_import_org_directory(?::jsonb)")) {
+            ps.setString(1, dir);
+            assertThatThrownBy(ps::executeQuery).isInstanceOf(SQLException.class).hasMessageContaining("permission denied");
+        }
+    }
 }

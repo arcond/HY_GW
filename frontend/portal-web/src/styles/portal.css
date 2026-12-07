@@ -182,6 +182,17 @@ body {
 .line-org-dept:hover, .line-org-member:hover { background: #f1f5f9; }
 .line-org-member { display: flex; justify-content: space-between; align-items: center; gap: 6px; padding: 3px 8px; }
 @media (max-width: 760px) { .line-dialog-body { grid-template-columns: 1fr; } }
+/* 조직도 창 (사이드 메뉴 아래 버튼) */
+.sidebar-org { padding: 8px 12px; border-top: 1px solid rgba(255,255,255,0.08); }
+.org-chart { width: min(440px, 96vw); }
+.org-chart > input { width: 100%; margin-bottom: 8px; }
+.org-tree { border: 1px solid var(--border-color); border-radius: 6px; height: min(560px, 65vh); overflow-y: auto; padding: 4px 0; font-size: 13px; }
+.org-dept, .org-person { display: block; width: 100%; text-align: left; border: 0; background: none; cursor: pointer; font: inherit; padding: 4px 10px; }
+.org-dept { font-weight: 600; }
+.org-dept:hover, .org-person:hover { background: #f1f5f9; }
+.org-person small { color: var(--text-secondary); }
+.org-empty { display: block; padding: 8px 12px; color: #64748b; font-size: 12px; }
+.org-profile { width: min(420px, 94vw); }
 /* 결재양식 선택 창: 분류 트리 | 상세정보 */
 .form-picker { width: min(760px, 96vw); }
 .form-picker-body { display: grid; grid-template-columns: 300px 1fr; gap: 12px; }
