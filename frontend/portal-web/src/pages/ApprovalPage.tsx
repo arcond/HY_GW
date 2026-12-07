@@ -8,16 +8,29 @@ import { FormFieldsInput, FormFieldsView, missingRequired } from "../components/
 
 const SEC_ORDER: SecurityLevel[] = ["PUBLIC", "INTERNAL", "CONFIDENTIAL"];
 
-/** 문서함 탭 (운영 그룹웨어의 결재 대기·예정·기안·결재·참조 문서함 구성을 따른다) */
-const BOXES: { key: ApprovalBox; label: string }[] = [
-  { key: "TODO", label: "결재 대기" },
-  { key: "UPCOMING", label: "결재 예정" },
-  { key: "DRAFTED", label: "기안 문서함" },
-  { key: "DECIDED", label: "결재 문서함" },
-  { key: "REFERENCE", label: "참조/열람 문서함" },
-  { key: "TEMP", label: "임시 저장" },
-  { key: "DEPT_DONE", label: "부서 기안 완료함" },
+/** 왼쪽 문서함 메뉴 (운영 그룹웨어의 결재하기·개인 문서함·부서 문서함 구성). unread = 내가 아직 안 읽은 참조/열람만 */
+type NavItem = { box: ApprovalBox; label: string; unread?: boolean };
+const NAV: { group: string; items: NavItem[] }[] = [
+  { group: "결재하기", items: [
+    { box: "TODO", label: "결재 대기 문서" },
+    { box: "REFERENCE", label: "참조/열람 대기 문서", unread: true },
+    { box: "UPCOMING", label: "결재 예정 문서" },
+  ] },
+  { group: "개인 문서함", items: [
+    { box: "DRAFTED", label: "기안 문서함" },
+    { box: "TEMP", label: "임시 저장함" },
+    { box: "DECIDED", label: "결재 문서함" },
+    { box: "REFERENCE", label: "참조/열람 문서함" },
+  ] },
+  { group: "부서 문서함", items: [
+    { box: "DEPT_DONE", label: "기안 완료함" },
+  ] },
 ];
+const isRefStep = (s: ApprovalStep) => s.stepType === "REFERENCE" || s.stepType === "VIEWER";
+const DOC_STATUS: Record<ApprovalDocument["status"], [string, string]> = {
+  DRAFT: ["임시 저장", "badge-slate"], IN_PROGRESS: ["진행중", "badge-amber"], APPROVED: ["완료", "badge-green"], REJECTED: ["반려", "badge-red"],
+};
+type SortCol = "created" | "done" | "form" | "title" | "drafter" | "docNo";
 
 const STEP_TYPE_LABEL: Record<string, string> = { APPROVAL: "결재", AGREEMENT: "합의", REFERENCE: "참조", VIEWER: "열람" };
 
@@ -44,6 +57,13 @@ export const ApprovalPage: React.FC = () => {
   const [box, setBox] = useState<ApprovalBox>("TODO");
   const [boxDocs, setBoxDocs] = useState<ApprovalDocument[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<number | null>(null);
+  // 목록: 참조/열람 대기만, 구분(참조/열람), 검색, 정렬, 쪽
+  const [unreadOnly, setUnreadOnly] = useState(false);
+  const [kind, setKind] = useState<"ALL" | "REFERENCE" | "VIEWER">("ALL");
+  const [query, setQuery] = useState("");
+  const [sort, setSort] = useState<{ col: SortCol; desc: boolean }>({ col: "created", desc: true });
+  const [pageSize, setPageSize] = useState(20);
+  const [page, setPage] = useState(0);
   const [decisionComment, setDecisionComment] = useState("");
 
   // 기안 작성 폼 상태 (결재선은 양식 기본값에서 시작해 기안자가 결재 정보 창에서 바꾼다)
@@ -97,7 +117,7 @@ export const ApprovalPage: React.FC = () => {
       .catch(() => setLineValue((v) => ({ ...v, line: [] })));
   }, [subTab, selectedFormId, lineFormId, loadDefaultLine]);
 
-  const selectedDoc = boxDocs.find((d) => d.docId === selectedDocId) ?? boxDocs[0] ?? null;
+  const selectedDoc = boxDocs.find((d) => d.docId === selectedDocId) ?? null;
   const orderedSteps = selectedDoc?.steps.filter((s) => s.stepType !== "REFERENCE" && s.stepType !== "VIEWER") ?? [];
   const referenceSteps = selectedDoc?.steps.filter((s) => s.stepType === "REFERENCE" || s.stepType === "VIEWER") ?? [];
   const currentStep = orderedSteps.find((s) => s.stepOrder === selectedDoc?.currentStepOrder);
@@ -280,80 +300,133 @@ export const ApprovalPage: React.FC = () => {
       : key === "TEMP" ? approvalCounts.temp : 0;
 
 
-  return (
-    <div>
-      <div className="tabs">
-        <button className={`tab-btn ${subTab === "inbox" ? "active" : ""}`} onClick={() => setSubTab("inbox")}>
-          결재 문서함
-        </button>
-        <button className={`tab-btn ${subTab === "draft" ? "active" : ""}`} onClick={startNewDraft}>
-          + 새 결재 진행
-        </button>
-        <button className={`tab-btn ${subTab === "sign" ? "active" : ""}`} onClick={() => setSubTab("sign")}>
-          전자서명 관리
-        </button>
-      </div>
+  const navCount = (it: NavItem) =>
+    it.unread ? approvalCounts.referenceUnread : it.box === "REFERENCE" ? 0 : boxCount(it.box);
+  const openNav = (it: NavItem) => {
+    setBox(it.box); setUnreadOnly(!!it.unread); setSubTab("inbox");
+    setSelectedDocId(null); setKind("ALL"); setQuery(""); setPage(0);
+  };
+  const isActive = (it: NavItem) => subTab === "inbox" && box === it.box && (it.box !== "REFERENCE" || !!it.unread === unreadOnly);
+  const navLabel = NAV.flatMap((g) => g.items).find(isActive)?.label ?? "";
 
-      {subTab === "inbox" && (
-        <>
-          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginBottom: 12 }}>
-            {BOXES.map((b) => (
-              <button
-                key={b.key}
-                className={`btn btn-sm ${box === b.key ? "btn-primary" : ""}`}
-                onClick={() => { setBox(b.key); setSelectedDocId(null); }}
-              >
-                {b.label}{boxCount(b.key) > 0 && <span className="nav-badge" style={{ marginLeft: 6 }}>{boxCount(b.key)}</span>}
+  const myRefStep = (d: ApprovalDocument) => d.steps.find((s) => s.approverId === userId && isRefStep(s));
+  const doneAt = (d: ApprovalDocument) => d.status === "APPROVED" || d.status === "REJECTED"
+    ? d.steps.filter((s) => !isRefStep(s)).map((s) => s.decidedAtUtc ?? "").sort().pop() ?? "" : "";
+  const day = (utc: string) => (utc ? formatUtcToLocal(utc).slice(0, 12).replace(/\. /g, "-") : "");
+  const sortKey: Record<SortCol, (d: ApprovalDocument) => string> = {
+    created: (d) => d.createdAtUtc, done: doneAt, form: (d) => d.formName, title: (d) => d.title,
+    drafter: (d) => d.drafterName, docNo: (d) => d.docNo ?? "",
+  };
+  // shortcut: 검색·정렬·쪽 나누기는 브라우저에서 한다(서버가 문서함 전체를 준다). 문서함이 수천 건이 되면 서버 쪽 나누기로 바꾼다.
+  const q = query.trim().toLowerCase();
+  const rows = boxDocs
+    .filter((d) => box !== "REFERENCE" || ((!unreadOnly || myRefStep(d)?.decisionStatus === "UNREAD") && (kind === "ALL" || myRefStep(d)?.stepType === kind)))
+    .filter((d) => !q || [d.title, d.formName, d.drafterName, d.docNo ?? ""].some((x) => x.toLowerCase().includes(q)))
+    .sort((a, b) => sortKey[sort.col](a).localeCompare(sortKey[sort.col](b), "ko") * (sort.desc ? -1 : 1));
+  const pageCount = Math.max(1, Math.ceil(rows.length / pageSize));
+  const curPage = Math.min(page, pageCount - 1);
+  const pageRows = rows.slice(curPage * pageSize, (curPage + 1) * pageSize);
+  const pageStart = Math.floor(curPage / 10) * 10;
+  const th = (col: SortCol, label: string) => (
+    <th aria-sort={sort.col === col ? (sort.desc ? "descending" : "ascending") : "none"}>
+      <button type="button" className="appr-sort" onClick={() => setSort((x) => ({ col, desc: x.col === col ? !x.desc : col === "created" || col === "done" }))}>
+        {label} {sort.col === col ? (sort.desc ? "▾" : "▴") : "↕"}
+      </button>
+    </th>
+  );
+
+  return (
+    <div className="appr-layout">
+      <nav className="appr-nav" aria-label="전자결재 메뉴">
+        <button type="button" className="btn appr-new" onClick={startNewDraft}>새 결재 진행</button>
+        {NAV.map((g) => (
+          <div key={g.group} className="appr-nav-section">
+            <div className="appr-nav-group">{g.group}</div>
+            {g.items.map((it) => (
+              <button key={it.label} type="button" className={`appr-nav-item ${isActive(it) ? "active" : ""}`} aria-current={isActive(it) ? "page" : undefined} onClick={() => openNav(it)}>
+                {it.label}{navCount(it) > 0 && <span className="appr-nav-count">{navCount(it)}</span>}
               </button>
             ))}
           </div>
+        ))}
+        <div className="appr-nav-section">
+          <div className="appr-nav-group">설정</div>
+          <button type="button" className={`appr-nav-item ${subTab === "sign" ? "active" : ""}`} onClick={() => setSubTab("sign")}>전자서명 관리</button>
+        </div>
+      </nav>
 
-          <div className="grid-2">
-            <div className="card">
-              <div className="card-header">
-                <span className="card-title">{BOXES.find((b) => b.key === box)?.label} ({activeCompany})</span>
-                <span className="badge badge-slate">{box === "DEPT_DONE" ? "내 부서에서 기안해 완료된 문서" : "내가 관여한 문서만 표시"}</span>
-              </div>
-              {boxDocs.length === 0 ? (
-                <p style={{ color: "#64748b" }}>문서가 없습니다.</p>
-              ) : (
-                <table className="table">
-                  <thead>
-                    <tr><th>기안일</th><th>문서번호</th><th>양식 / 제목</th><th>기안자</th><th>첨부</th><th>보안</th><th>상태</th></tr>
-                  </thead>
-                  <tbody>
-                    {boxDocs.map((d) => (
-                      <tr
-                        key={d.docId}
-                        style={{ cursor: "pointer", background: selectedDoc?.docId === d.docId ? "#eff6ff" : undefined }}
-                        onClick={() => setSelectedDocId(d.docId)}
-                      >
-                        <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>{formatUtcToLocal(d.createdAtUtc).slice(0, 12)}</td>
-                        <td style={{ whiteSpace: "nowrap", fontSize: 12 }}>{d.docNo ?? "-"}</td>
-                        <td>
-                          <div style={{ fontSize: 11.5, color: "#64748b" }}>{d.formName}</div>
-                          {d.urgent && <span className="badge badge-red" style={{ marginRight: 6 }}>긴급</span>}
-                          <strong>{d.title}</strong>
-                        </td>
-                        <td>{d.drafterName}</td>
-                        <td style={{ whiteSpace: "nowrap" }}>{d.attachments.length > 0 ? `📎 ${d.attachments.length}` : ""}</td>
-                        <td><span className={`badge ${d.securityLevel === "CONFIDENTIAL" ? "badge-red" : "badge-slate"}`}>{d.securityLevel}</span></td>
-                        <td>
-                          <span className={`badge ${d.status === "APPROVED" ? "badge-green" : d.status === "REJECTED" ? "badge-red" : d.status === "DRAFT" ? "badge-slate" : "badge-amber"}`}>
-                            {d.status === "DRAFT" ? "임시 저장" : d.status === "IN_PROGRESS" ? "진행중" : d.status === "APPROVED" ? "완료" : "반려"}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              )}
+      <div className="appr-main">
+      {subTab === "inbox" && (!selectedDoc ? (
+        <div className="card">
+          <div className="card-header">
+            <span className="card-title">{navLabel} <small style={{ color: "#64748b", fontWeight: 400 }}>({activeCompany}, {rows.length}건)</small></span>
+            <div style={{ display: "flex", gap: 8 }}>
+              <input value={query} onChange={(e) => { setQuery(e.target.value); setPage(0); }} placeholder="제목·양식·기안자·문서번호" aria-label="문서 검색" />
+              <select value={pageSize} onChange={(e) => { setPageSize(Number(e.target.value)); setPage(0); }} aria-label="쪽당 문서 수">
+                {[10, 20, 50].map((n) => <option key={n} value={n}>{n}</option>)}
+              </select>
             </div>
-
+          </div>
+          {box === "REFERENCE" && (
+            <div className="tabs">
+              {([["ALL", "전체"], ["REFERENCE", "참조"], ["VIEWER", "열람"]] as const).map(([k, l]) => (
+                <button key={k} type="button" className={`tab-btn ${kind === k ? "active" : ""}`} onClick={() => { setKind(k); setPage(0); }}>{l}</button>
+              ))}
+            </div>
+          )}
+          {rows.length === 0 ? (
+            <p style={{ color: "#64748b" }}>문서가 없습니다.</p>
+          ) : (
+            <div style={{ overflowX: "auto" }}>
+            <table className="table appr-table">
+              <thead>
+                <tr>
+                  {th("created", "기안일")}{th("done", "완료일")}
+                  {box === "REFERENCE" && <th>구분</th>}
+                  {th("form", "결재양식")}<th>긴급</th>{th("title", "제목")}<th>첨부</th>{th("drafter", "기안자")}{th("docNo", "문서번호")}<th>결재상태</th>
+                </tr>
+              </thead>
+              <tbody>
+                {pageRows.map((d) => {
+                  const ref = myRefStep(d);
+                  return (
+                    <tr key={d.docId} className={ref?.decisionStatus === "UNREAD" ? "appr-unread" : undefined}>
+                      <td>{day(d.createdAtUtc)}</td>
+                      <td>{day(doneAt(d))}</td>
+                      {box === "REFERENCE" && <td>{ref ? STEP_TYPE_LABEL[ref.stepType] : ""}</td>}
+                      <td>{d.formName}</td>
+                      <td>{d.urgent && <span className="badge badge-red">긴급</span>}</td>
+                      <td className="appr-title">
+                        <button type="button" className="appr-link" onClick={() => setSelectedDocId(d.docId)}>{d.title}</button>
+                        {d.securityLevel === "CONFIDENTIAL" && <span className="badge badge-red" style={{ marginLeft: 6 }}>대외비</span>}
+                      </td>
+                      <td>{d.attachments.length > 0 ? `📎 ${d.attachments.length}` : ""}</td>
+                      <td>{d.drafterName}</td>
+                      <td>{d.docNo ?? "-"}</td>
+                      <td><span className={`badge ${DOC_STATUS[d.status][1]}`}>{DOC_STATUS[d.status][0]}</span></td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+            </div>
+          )}
+          {pageCount > 1 && (
+            <nav className="appr-pager" aria-label="쪽 이동">
+              <button type="button" className="btn btn-sm" disabled={curPage === 0} onClick={() => setPage(0)} aria-label="처음">«</button>
+              <button type="button" className="btn btn-sm" disabled={curPage === 0} onClick={() => setPage(curPage - 1)} aria-label="이전">‹</button>
+              {Array.from({ length: Math.min(10, pageCount - pageStart) }, (_, i) => pageStart + i).map((n) => (
+                <button key={n} type="button" className={`btn btn-sm ${n === curPage ? "btn-primary" : ""}`} aria-current={n === curPage ? "page" : undefined} onClick={() => setPage(n)}>{n + 1}</button>
+              ))}
+              <button type="button" className="btn btn-sm" disabled={curPage >= pageCount - 1} onClick={() => setPage(curPage + 1)} aria-label="다음">›</button>
+              <button type="button" className="btn btn-sm" disabled={curPage >= pageCount - 1} onClick={() => setPage(pageCount - 1)} aria-label="끝">»</button>
+            </nav>
+          )}
+        </div>
+      ) : (
             <div className="card">
-              {!selectedDoc ? (
-                <p style={{ color: "#64748b" }}>좌측 목록에서 결재 문서를 선택하세요.</p>
-              ) : selectedDoc.masked ? (
+              <button type="button" className="btn btn-sm" style={{ marginBottom: 12 }} onClick={() => setSelectedDocId(null)}>← 목록</button>
+              {selectedDoc.masked ? (
                 <div className="security-banner">
                   <strong>[ABAC 접근 차단 — 대외비 문서]</strong><br />
                   대외비(CONFIDENTIAL) 문서({selectedDoc.docNo ?? "임시 저장"})는 정규직 + 사내망/VPN 접속에서만 제목·내용을 볼 수 있습니다. 서버가 내용을 가렸습니다.
@@ -460,9 +533,7 @@ export const ApprovalPage: React.FC = () => {
                 </div>
               )}
             </div>
-          </div>
-        </>
-      )}
+      ))}
 
       {subTab === "draft" && (
         <form className="card" onSubmit={(e) => void handleDraftSubmit(e)} style={{ maxWidth: 760 }}>
@@ -628,6 +699,7 @@ export const ApprovalPage: React.FC = () => {
           )}
         </div>
       )}
+      </div>
     </div>
   );
 };
