@@ -143,7 +143,7 @@ export const ApprovalPage: React.FC = () => {
   // 문서를 바꾸면 입력·댓글을 비우고, 상신된 문서면 댓글을 불러온다
   const commentsOn = !!selectedDoc && selectedDoc.status !== "DRAFT" && !selectedDoc.masked;
   useEffect(() => {
-    setDecisionComment(""); setDecisionError(""); setCommentText(""); setComments([]);
+    setDecisionComment(""); setDecisionError(""); setCommentText(""); setComments([]); setSideTab("line");
     if (commentsOn && selectedDoc) loadApprovalComments(selectedDoc.docId).then(setComments).catch(() => setComments([]));
   }, [selectedDoc?.docId, commentsOn, loadApprovalComments]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -606,7 +606,8 @@ export const ApprovalPage: React.FC = () => {
                       </ul>
                       <div className="appr-comment-form">
                         <textarea aria-label="댓글 입력" rows={2} maxLength={2000} value={commentText}
-                          onChange={(e) => setCommentText(e.target.value)} placeholder="댓글을 입력하세요" />
+                          onChange={(e) => setCommentText(e.target.value)} placeholder="댓글을 입력하세요 (Ctrl+Enter 등록)"
+                          onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); void postComment(); } }} />
                         <button type="button" className="btn btn-primary" disabled={!commentText.trim()} onClick={() => void postComment()}>등록</button>
                       </div>
                     </section>

@@ -284,6 +284,9 @@ body {
 .appr-paper-content { white-space: pre-wrap; border: 1px solid #cbd5e1; padding: 12px; margin-top: 10px; }
 .appr-paper-files { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 22px; padding: 8px 10px; background: #f8fafc; border: 1px solid var(--border-color); font-size: 12.5px; color: var(--text-secondary); }
 .appr-side { border-left: 1px solid var(--border-color); padding-left: 14px; }
+.appr-side .tabs { flex-wrap: nowrap; gap: 2px; }
+.appr-side .tab-btn { padding-left: 8px; padding-right: 8px; white-space: nowrap; font-size: 13px; }
+.admin-form-actions { display: flex; gap: 6px; }
 .appr-side-line { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 12px; }
 .appr-side-line li { display: flex; flex-direction: column; gap: 2px; font-size: 12.5px; padding: 4px 6px; border-radius: 6px; }
 .appr-side-line li.current { background: #eff6ff; }
