@@ -443,7 +443,9 @@ class ApprovalLineEditorIT {
         json(postJson("/approvals/my-lines", Map.of("name", "bad", "entries", List.of(e("AGREEMENT", "kr.a1")))).with(staffKr()), 400);
         json(postJson("/approvals/my-lines", Map.of("name", "bad", "entries", List.of(e("APPROVAL", "staff.kr")))).with(staffKr()), 400);
         json(postJson("/approvals/my-lines", Map.of("name", "bad", "entries", List.of(e("APPROVAL", "staff.vn")))).with(staffKr()), 422);
-        json(postJson("/approvals/my-lines", Map.of("name", " ", "entries", List.of(e("APPROVAL", "admin.kr")))).with(staffKr()), 400);
+        // 거부 응답에는 서비스가 쓴 사유가 detail 로 담긴다 (화면 알림에 그대로 보인다)
+        assertThat(json(postJson("/approvals/my-lines", Map.of("name", " ", "entries", List.of(e("APPROVAL", "admin.kr")))).with(staffKr()), 400)
+            .get("detail").asText()).isEqualTo("결재선 이름은 1~100자여야 합니다.");
         json(postJson("/approvals/my-lines", Map.of("name", "bad", "agreementMode", "X",
             "entries", List.of(e("APPROVAL", "admin.kr")))).with(staffKr()), 400);
         assertThat(json(get("/bff/v1/approvals/my-lines").with(staffKr()), 200)).hasSize(1);

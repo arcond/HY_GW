@@ -532,7 +532,9 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
     if (!res.ok) {
       const msg = await res.text();
-      throw new Error(msg || `HTTP ${res.status}`);
+      let detail = "";
+      try { detail = String(JSON.parse(msg).detail ?? ""); } catch { /* JSON 이 아니면 원문 */ }
+      throw new Error(detail || msg || `HTTP ${res.status}`);
     }
     return res.json() as Promise<T>;
   }, [requestHeaders]);

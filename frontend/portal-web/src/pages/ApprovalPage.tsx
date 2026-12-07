@@ -6,6 +6,8 @@ import { ApprovalLineDialog, ApprovalLineValue, LINE_TYPE_LABEL, memberLabel } f
 import { FormPickerDialog } from "../components/FormPickerDialog";
 import { FormFieldsInput, FormFieldsView, missingRequired } from "../components/FormFields";
 
+const SEC_ORDER: SecurityLevel[] = ["PUBLIC", "INTERNAL", "CONFIDENTIAL"];
+
 /** 문서함 탭 (운영 그룹웨어의 결재 대기·예정·기안·결재·참조 문서함 구성을 따른다) */
 const BOXES: { key: ApprovalBox; label: string }[] = [
   { key: "TODO", label: "결재 대기" },
@@ -130,6 +132,9 @@ export const ApprovalPage: React.FC = () => {
   const pickForm = (formId: number) => {
     // 다른 양식이면 항목 구성이 달라지므로 입력값을 비운다
     if (formId !== selectedFormId) setFieldValues({});
+    // 양식 최소 보안등급보다 낮으면 서버가 거부하므로 올려 둔다 (예: 설비투자 품의서 = CONFIDENTIAL)
+    const min = availableForms.find((f) => f.formId === formId)?.minSecurityLevel ?? "PUBLIC";
+    if (SEC_ORDER.indexOf(draftSec) < SEC_ORDER.indexOf(min)) setDraftSec(min);
     setSelectedFormId(formId);
     setPickerOpen(false);
   };
@@ -476,9 +481,9 @@ export const ApprovalPage: React.FC = () => {
             <div className="field">
               <label>보안 등급 (ABAC 통제 기준)</label>
               <select value={draftSec} onChange={(e) => setDraftSec(e.target.value as SecurityLevel)}>
-                <option value="PUBLIC">PUBLIC (일반)</option>
-                <option value="INTERNAL">INTERNAL (사내한)</option>
-                <option value="CONFIDENTIAL">CONFIDENTIAL (대외비 — 사내망 전용)</option>
+                {([["PUBLIC", "PUBLIC (일반)"], ["INTERNAL", "INTERNAL (사내한)"], ["CONFIDENTIAL", "CONFIDENTIAL (대외비 — 사내망 전용)"]] as const).map(([v, l]) => (
+                  <option key={v} value={v} disabled={!!selectedForm && SEC_ORDER.indexOf(v) < SEC_ORDER.indexOf(selectedForm.minSecurityLevel)}>{l}</option>
+                ))}
               </select>
             </div>
           </div>
