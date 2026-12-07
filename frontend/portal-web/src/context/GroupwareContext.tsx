@@ -64,6 +64,10 @@ export interface OrgTree {
   members: { deptId: string; userId: string; fullName: string; positionTitle: string; isPrimary: boolean }[];
 }
 
+/** 사이드 메뉴 조직도: 본사(ERP) + 해외 사업장(표시 전용 명부). 연락처는 없으면 빈 문자열 */
+export interface OrgPerson { id: string; deptId: string; name: string; title: string; empNo: string; email: string; ext: string; mobile: string }
+export interface OrgChart { departments: OrgTree["departments"]; people: OrgPerson[] }
+
 export interface MyApprovalLine { lineId: number; name: string; entries: LineEntry[]; agreementMode: AgreementMode }
 
 /** 결재선 행 유형: 결재, 합의, 참조(순서 없음) */
@@ -260,6 +264,7 @@ interface GroupwareContextValue {
   /** 관리자: 양식 이름·기본 결재선 등 수정. 서버가 거부하면 오류를 던진다 */
   updateApprovalForm: (formId: number, patch: Partial<Pick<ApprovalFormTemplate, "formName" | "workflowType" | "minSecurityLevel" | "defaultSteps">> & FormDesignPayload) => Promise<void>;
   loadOrg: () => Promise<OrgTree>;
+  loadOrgChart: () => Promise<OrgChart>;
   /** 양식 기본 결재선을 로그인 사용자 기준 실제 사람으로 */
   loadDefaultLine: (formId: number) => Promise<LineEntry[]>;
   loadMyLines: () => Promise<MyApprovalLine[]>;
@@ -663,6 +668,18 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     };
   }, [api]);
 
+  const loadOrgChart = useCallback(async (): Promise<OrgChart> => {
+    const r = await api<{ departments: Record<string, unknown>[]; people: Record<string, unknown>[] }>("/org/chart");
+    const str = (v: unknown) => (v == null ? "" : String(v));
+    return {
+      departments: r.departments.map((d) => ({ deptId: String(d.dept_id), deptName: String(d.dept_name), parentDeptId: d.parent_dept_id ? String(d.parent_dept_id) : null })),
+      people: r.people.map((p) => ({
+        id: String(p.id), deptId: String(p.dept_id), name: str(p.name), title: str(p.title), empNo: str(p.emp_no),
+        email: str(p.email), ext: str(p.ext), mobile: str(p.mobile),
+      })),
+    };
+  }, [api]);
+
   const loadDefaultLine = useCallback(async (formId: number): Promise<LineEntry[]> =>
     (await api<{ line: LineEntry[] }>(`/approvals/forms/${formId}/default-line`)).line
       .map((e) => ({ type: e.type, userId: e.userId })), [api]);
@@ -888,7 +905,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       backendConnected, currentUser, activeCompany, setActiveCompany, allowedCompanies, activeRole,
       internalNetwork, logout, userId, userName,
       signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
-      forms, addApprovalForm, updateApprovalForm, loadFormCategories, loadOrg, loadDefaultLine, loadMyLines, saveMyLine, deleteMyLine, documents, draftDocument, updateDraft, discardDraft,
+      forms, addApprovalForm, updateApprovalForm, loadFormCategories, loadOrg, loadOrgChart, loadDefaultLine, loadMyLines, saveMyLine, deleteMyLine, documents, draftDocument, updateDraft, discardDraft,
       uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment, decideDocument, downloadApprovalPdf,
       approvalCounts, loadApprovalBox, markReferenceRead,
       boards, addBoard, recentPosts, recentPostsTotal, boardPage, loadBoardPosts, loadPostDetail, addPost, updatePost, deletePost,
