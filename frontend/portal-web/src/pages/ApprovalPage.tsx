@@ -168,7 +168,7 @@ export const ApprovalPage: React.FC = () => {
   const deptLabel = org?.departments.find((d) => d.deptId === currentUser?.deptId)?.deptName ?? currentUser?.deptId ?? "-";
 
   const formatSize = (bytes: number) =>
-    bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : `${Math.max(1, Math.round(bytes / 1024))}KB`;
+    bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)}MB` : bytes === 0 ? "0KB" : `${Math.max(1, Math.round(bytes / 1024))}KB`;
 
   const removeExistingFile = async (fileId: number) => {
     if (await deleteApprovalAttachment(fileId)) setExistingFiles((fs) => fs.filter((f) => f.fileId !== fileId));
