@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
-import { CompanyCode, LineEntryType, OrgTree, SecurityLevel, TemplateStep, useGroupware } from "../context/GroupwareContext";
+import { CompanyCode, FormCategory, LineEntryType, OrgTree, SecurityLevel, TemplateStep, useGroupware } from "../context/GroupwareContext";
 import { memberLabel } from "../components/ApprovalLineDialog";
+import { FormDesign, FormDesigner, designFromForm, designToPayload, emptyDesign } from "../components/FormDesigner";
 
 const ROLE_LABEL: Record<string, string> = { DEPT_HEAD: "기안자 부서장", ENTITY_HEAD: "법인장" };
 const DEFAULT_STEPS: TemplateStep[] = [{ type: "APPROVAL", role: "DEPT_HEAD" }, { type: "APPROVAL", role: "ENTITY_HEAD" }];
@@ -46,9 +47,14 @@ const TemplateStepsEditor: React.FC<{ steps: TemplateStep[]; onChange: (s: Templ
 
 /** [관리자 전용 콘솔] — 전자결재 양식·워크플로우 규칙 동적 추가 & 신규 게시판 동적 추가 */
 export const AdminPage: React.FC = () => {
-  const { activeRole, forms, addApprovalForm, updateApprovalForm, loadOrg, activeCompany, boards, addBoard } = useGroupware();
+  const { activeRole, forms, addApprovalForm, updateApprovalForm, loadFormCategories, loadOrg, activeCompany, boards, addBoard } = useGroupware();
   const [org, setOrg] = useState<OrgTree | null>(null);
   useEffect(() => { if (activeRole === "SYSTEM_ADMIN") loadOrg().then(setOrg).catch(() => setOrg(null)); }, [activeRole, activeCompany, loadOrg]);
+  const [categories, setCategories] = useState<FormCategory[]>([]);
+  useEffect(() => { if (activeRole === "SYSTEM_ADMIN") loadFormCategories().then(setCategories).catch(() => setCategories([])); }, [activeRole, loadFormCategories]);
+  const [fDesign, setFDesign] = useState<FormDesign>(emptyDesign);
+  /** 항목(입력칸)을 고치는 중인 기존 양식 */
+  const [designing, setDesigning] = useState<{ formId: number; design: FormDesign; error: string } | null>(null);
   const [fSteps, setFSteps] = useState<TemplateStep[]>(DEFAULT_STEPS);
   /** 기본 결재선을 고치는 중인 기존 양식 */
   const [editing, setEditing] = useState<{ formId: number; steps: TemplateStep[] } | null>(null);
@@ -57,7 +63,6 @@ export const AdminPage: React.FC = () => {
   const [fCompany, setFCompany] = useState<CompanyCode | "ALL">("ALL");
   const [fCode, setFCode] = useState("");
   const [fName, setFName] = useState("");
-  const [fCat, setFCat] = useState("재무/구매");
   const [fType, setFType] = useState<"STANDARD" | "FAST_TRACK" | "CRITICAL">("STANDARD");
   const [fSec, setFSec] = useState<SecurityLevel>("INTERNAL");
 
@@ -89,12 +94,13 @@ export const AdminPage: React.FC = () => {
     if (!hasApproval(steps)) { alert("기본 결재선에 결재 단계가 하나 이상 있어야 합니다."); return; }
     try {
       await addApprovalForm({
+        ...designToPayload(fDesign),
         companyCode: fCompany, formCode: fCode.toUpperCase(), formName: fName,
-        category: fCat, workflowType: fType, slaHours: fType === "FAST_TRACK" ? 12 : 24,
+        category: categories.find((c) => c.categoryCode === fDesign.categoryCode)?.categoryName ?? "일반", workflowType: fType, slaHours: fType === "FAST_TRACK" ? 12 : 24,
         minSecurityLevel: fSec, defaultSteps: steps,
       });
     } catch (err) { alert(`양식 추가가 거부되었습니다: ${err instanceof Error ? err.message : String(err)}`); return; }
-    setFCode(""); setFName(""); setFSteps(DEFAULT_STEPS);
+    setFCode(""); setFName(""); setFSteps(DEFAULT_STEPS); setFDesign(emptyDesign());
     alert("새 전자결재 양식이 추가되었습니다. 전자결재 > 새 기안 작성에서 바로 사용할 수 있습니다.");
   };
 
@@ -103,6 +109,20 @@ export const AdminPage: React.FC = () => {
     if (!hasApproval(editing.steps)) { alert("결재 단계가 하나 이상 있어야 합니다."); return; }
     try { await updateApprovalForm(editing.formId, { defaultSteps: editing.steps }); setEditing(null); }
     catch (err) { alert(`저장이 거부되었습니다: ${err instanceof Error ? err.message : String(err)}`); }
+  };
+
+  const openDesigner = (formId: number) => {
+    const f = forms.find((x) => x.formId === formId);
+    if (f) setDesigning({ formId, design: designFromForm(f, categories.find((c) => c.categoryName === f.category)?.categoryCode ?? ""), error: "" });
+  };
+  const saveDesign = async () => {
+    if (!designing) return;
+    try {
+      // 항목을 모두 지우고 저장하면 항목 없는 자유 양식으로 돌아가므로 빈 schema 를 보낸다
+      const payload = designToPayload(designing.design);
+      await updateApprovalForm(designing.formId, { ...payload, schema: payload.schema ?? { fields: [] } });
+      setDesigning(null);
+    } catch (err) { setDesigning({ ...designing, error: err instanceof Error ? err.message : String(err) }); }
   };
 
   const stepsText = (steps: TemplateStep[]) => steps.map((st) =>
@@ -153,7 +173,13 @@ export const AdminPage: React.FC = () => {
             <div className="field"><label>양식 명칭</label><input required value={fName} onChange={(e) => setFName(e.target.value)} placeholder="예: 해외출장 신청서" /></div>
           </div>
           <div className="form-grid">
-            <div className="field"><label>카테고리</label><input value={fCat} onChange={(e) => setFCat(e.target.value)} /></div>
+            <div className="field">
+              <label htmlFor="add-cat">카테고리</label>
+              <select id="add-cat" value={fDesign.categoryCode} onChange={(e) => setFDesign({ ...fDesign, categoryCode: e.target.value })}>
+                <option value="">(기본)</option>
+                {categories.map((c) => <option key={c.categoryCode} value={c.categoryCode}>{c.categoryName}</option>)}
+              </select>
+            </div>
             <div className="field">
               <label>기본 보안 등급</label>
               <select value={fSec} onChange={(e) => setFSec(e.target.value as SecurityLevel)}>
@@ -167,6 +193,10 @@ export const AdminPage: React.FC = () => {
             <label>기본 결재선 (기안자가 상신할 때 자유롭게 바꿀 수 있음{fCompany === "ALL" ? ", 전사 공통 양식은 역할만" : ""})</label>
             <TemplateStepsEditor steps={fSteps} onChange={setFSteps} allowPerson={fCompany !== "ALL"} org={org} />
           </div>
+          <details className="field">
+            <summary>입력 항목 설계 (비우면 본문 입력 양식)</summary>
+            <FormDesigner value={fDesign} onChange={setFDesign} categories={categories} />
+          </details>
           <button type="submit" className="btn btn-primary">결재 양식 추가</button>
         </form>
         <div style={{ marginTop: 18 }}>
@@ -180,12 +210,24 @@ export const AdminPage: React.FC = () => {
                   <td>{f.formCode}</td><td>{f.formName}</td><td>{f.workflowType}</td>
                   <td style={{ fontSize: 12 }}>
                     {stepsText(f.defaultSteps)}{" "}
-                    <button type="button" className="btn btn-sm" onClick={() => setEditing({ formId: f.formId, steps: f.defaultSteps })}>편집</button>
+                    <button type="button" className="btn btn-sm" onClick={() => setEditing({ formId: f.formId, steps: f.defaultSteps })}>편집</button>{" "}
+                    <button type="button" className="btn btn-sm" onClick={() => openDesigner(f.formId)}>항목 편집</button>
                   </td>
                 </tr>
               ))}
             </tbody>
           </table>
+          {designing && (
+            <div className="card" style={{ marginTop: 10 }}>
+              <strong style={{ fontSize: 12.5 }}>{forms.find((x) => x.formId === designing.formId)?.formName} 입력 항목</strong>
+              <FormDesigner value={designing.design} onChange={(design) => setDesigning({ ...designing, design })} categories={categories} />
+              {designing.error && <div role="alert" className="designer-error">{designing.error}</div>}
+              <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => void saveDesign()}>저장</button>
+                <button type="button" className="btn btn-sm" onClick={() => setDesigning(null)}>취소</button>
+              </div>
+            </div>
+          )}
           {editing && (
             <div className="card" style={{ marginTop: 10 }}>
               <strong style={{ fontSize: 12.5 }}>{editingForm?.formName} 기본 결재선</strong>

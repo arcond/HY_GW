@@ -401,7 +401,7 @@ export const ApprovalPage: React.FC = () => {
                   )}
 
                   {(() => {
-                    const defs = forms.find((f) => f.formId === selectedDoc.formId)?.fields ?? [];
+                    const defs = selectedDoc.fieldDefs ?? forms.find((f) => f.formId === selectedDoc.formId)?.fields ?? [];
                     return defs.length > 0 && <div style={{ margin: "12px 0" }}><FormFieldsView defs={defs} values={selectedDoc.fields} /></div>;
                   })()}
                   {selectedDoc.content && (

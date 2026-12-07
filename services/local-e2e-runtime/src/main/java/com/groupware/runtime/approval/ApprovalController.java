@@ -74,6 +74,31 @@ public class ApprovalController {
         );
     }
 
+    /** 양식 디자이너의 분류 선택용: 전사(ALL)와 현재 법인의 활성 분류 */
+    @GetMapping("/admin/approval-form-categories")
+    @Transactional(readOnly = true)
+    @RequireGroupwareAuthz(resource = "APPROVAL_FORM", action = "ADMIN_MANAGE")
+    public List<Map<String, Object>> listApprovalFormCategories(AuthContext ctx) {
+        rlsAudit.applyRls(ctx);
+        authorizer.require(ctx, "APPROVAL_FORM", "ADMIN_MANAGE", Map.of("company_code", ctx.activeCompanyCode()));
+        return jdbc.queryForList(
+            "SELECT category_code AS \"categoryCode\", category_name AS \"categoryName\", sort_order AS \"sortOrder\" " +
+            "FROM approval_form_categories WHERE active_yn = TRUE AND company_code IN ('ALL', ?) ORDER BY sort_order, category_code",
+            ctx.activeCompanyCode()
+        );
+    }
+
+    /** categoryCode → category_id. 양식의 법인 또는 ALL 의 활성 분류만 허용 */
+    private Long categoryId(String company, Object code) {
+        List<Long> ids = jdbc.queryForList(
+            "SELECT category_id FROM approval_form_categories WHERE category_code = ? AND active_yn = TRUE AND company_code IN ('ALL', ?) " +
+            "ORDER BY (company_code = ?) DESC LIMIT 1",
+            Long.class, String.valueOf(code).trim().toUpperCase(Locale.ROOT), company, company
+        );
+        if (ids.isEmpty()) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "존재하지 않는 양식 분류입니다.");
+        return ids.get(0);
+    }
+
     @PostMapping("/admin/approval-forms")
     @Transactional
     @RequireGroupwareAuthz(resource = "APPROVAL_FORM", action = "ADMIN_MANAGE")
@@ -87,14 +112,17 @@ public class ApprovalController {
         String wfType = String.valueOf(req.getOrDefault("workflowType", "STANDARD"));
         String minSec = String.valueOf(req.getOrDefault("minSecurityLevel", "INTERNAL"));
 
-        String schemaJson = objectMapper.writeValueAsString(Map.of("fields", List.of("title", "content")));
+        String schemaJson = req.get("schema") != null
+            ? objectMapper.writeValueAsString(ApprovalFormFields.validateDefinitions(objectMapper.valueToTree(req.get("schema"))))
+            : objectMapper.writeValueAsString(Map.of("fields", List.of("title", "content")));
+        Long categoryId = req.get("categoryCode") != null ? categoryId(company, req.get("categoryCode")) : Long.valueOf(1);
         // 기본 결재선: 역할 또는 특정인 (없으면 부서장 1단계)
         String stepsJson = objectMapper.writeValueAsString(approvalLineResolver.normalizeTemplateSteps(company, req.get("defaultSteps")));
 
         Long formId = jdbc.queryForObject(
             "INSERT INTO approval_form_templates (category_id, company_code, form_code, form_name, workflow_type, schema_json, default_steps_json, min_security_level, created_by) " +
-            "VALUES (1, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?) RETURNING form_id",
-            Long.class, company, formCode, formName, wfType, schemaJson, stepsJson, minSec, ctx.userId()
+            "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?) RETURNING form_id",
+            Long.class, categoryId, company, formCode, formName, wfType, schemaJson, stepsJson, minSec, ctx.userId()
         );
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", String.valueOf(formId), "ADMIN_MANAGE", "ALLOW");
         return Map.of("formId", formId, "companyCode", company, "formCode", formCode, "formName", formName, "workflowType", wfType, "minSecurityLevel", minSec);
@@ -107,7 +135,7 @@ public class ApprovalController {
     public Map<String, Object> updateApprovalForm(AuthContext ctx, @PathVariable Long formId, @RequestBody Map<String, Object> req) throws Exception {
         rlsAudit.applyRls(ctx);
         List<Map<String, Object>> forms = jdbc.queryForList(
-            "SELECT company_code, form_name, workflow_type, min_security_level, active_yn, default_steps_json::text AS default_steps_json " +
+            "SELECT company_code, form_name, workflow_type, min_security_level, active_yn, category_id, schema_json::text AS schema_json, default_steps_json::text AS default_steps_json " +
             "FROM approval_form_templates WHERE form_id = ? AND company_code IN ('ALL', ?) FOR UPDATE",
             formId, ctx.activeCompanyCode()
         );
@@ -124,10 +152,14 @@ public class ApprovalController {
         String stepsJson = req.containsKey("defaultSteps")
             ? objectMapper.writeValueAsString(approvalLineResolver.normalizeTemplateSteps(company, req.get("defaultSteps")))
             : String.valueOf(form.get("default_steps_json"));
+        String schemaJson = req.get("schema") != null
+            ? objectMapper.writeValueAsString(ApprovalFormFields.validateDefinitions(objectMapper.valueToTree(req.get("schema"))))
+            : String.valueOf(form.get("schema_json"));
+        Object categoryId = req.get("categoryCode") != null ? categoryId(company, req.get("categoryCode")) : form.get("category_id");
         jdbc.update(
-            "UPDATE approval_form_templates SET form_name = ?, workflow_type = ?, min_security_level = ?, active_yn = ?, default_steps_json = ?::jsonb " +
-            "WHERE form_id = ?",
-            formName, wfType, minSec, active, stepsJson, formId
+            "UPDATE approval_form_templates SET form_name = ?, workflow_type = ?, min_security_level = ?, active_yn = ?, default_steps_json = ?::jsonb, " +
+            "schema_json = ?::jsonb, category_id = ? WHERE form_id = ?",
+            formName, wfType, minSec, active, stepsJson, schemaJson, categoryId, formId
         );
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", String.valueOf(formId), "ADMIN_MANAGE", "ALLOW");
         Map<String, Object> out = new LinkedHashMap<>();
@@ -408,7 +440,7 @@ public class ApprovalController {
             }
             draftLine.put("referenceUserIds", resolved.referenceUserIds());
             draftLine.put("viewerUserIds", resolved.viewerUserIds());
-            String draftPayload = objectMapper.writeValueAsString(Map.of("content", content, "fields", fields, "draftLine", draftLine));
+            String draftPayload = objectMapper.writeValueAsString(Map.of("content", content, "fields", fields, "fieldDefs", fieldDefs, "draftLine", draftLine));
             if (draftId == null) {
                 draftId = jdbc.queryForObject(
                     "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, is_urgent) " +
@@ -433,7 +465,7 @@ public class ApprovalController {
         List<ApprovalLineResolver.ResolvedStep> line = resolved.steps();
         Long seq = jdbc.queryForObject("SELECT nextval('approval_doc_no_seq')", Long.class);
         String docNo = ctx.activeCompanyCode() + "-" + java.time.Year.now(java.time.ZoneOffset.UTC) + "-" + String.format("%06d", seq);
-        String payloadJson = objectMapper.writeValueAsString(Map.of("content", content, "fields", fields, "opinion", opinion));
+        String payloadJson = objectMapper.writeValueAsString(Map.of("content", content, "fields", fields, "fieldDefs", fieldDefs, "opinion", opinion));
 
         Long docId;
         if (draftId == null) {
@@ -771,7 +803,7 @@ public class ApprovalController {
             pdf.add(new Paragraph("Document No: " + doc.get("doc_no")));
             pdf.add(new Paragraph("Title: " + doc.get("title")));
             pdf.add(new Paragraph("Status: " + doc.get("status")));
-            pdf.add(new Paragraph("Payload: " + doc.get("payload_json")));
+            pdf.add(new Paragraph("Payload: " + ApprovalFormFields.plainPayload(objectMapper, (String) doc.get("payload_json"))));
             pdf.close();
 
             HttpHeaders headers = new HttpHeaders();

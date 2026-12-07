@@ -205,5 +205,24 @@ body {
 .form-fields th { width: 130px; background: #f1f5f9; text-align: left; font-weight: 600; }
 .form-fields td textarea { width: 100%; min-height: 90px; }
 .form-fields .req { color: #dc2626; }
+.form-fields td.form-inline-cell { padding: 0; }
+.form-inline-table, .form-grid-table { width: 100%; border-collapse: collapse; }
+.form-inline-table th, .form-inline-table td, .form-grid-table th, .form-grid-table td { border: 1px solid #cbd5e1; padding: 6px 8px; }
+.form-inline-table th, .form-grid-table th { background: #f1f5f9; text-align: left; font-weight: 600; width: auto; }
+.form-inline-table select, .form-grid-table input { width: 100%; }
+.form-cascade { display: flex; gap: 6px; flex-wrap: wrap; }
+.rte { border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; }
+.rte-toolbar { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; border-bottom: 1px solid #cbd5e1; background: #f8fafc; align-items: center; }
+.rte-toolbar input[type="color"] { width: 28px; height: 26px; padding: 0; border: 1px solid #cbd5e1; }
+.rte-content { min-height: 140px; padding: 8px 10px; outline: none; }
+.rte-content table, .rte-view table { border-collapse: collapse; }
+.rte-content th, .rte-content td, .rte-view th, .rte-view td { border: 1px solid #cbd5e1; padding: 4px 8px; min-width: 40px; }
+.rte-view blockquote, .rte-content blockquote { border-left: 3px solid #cbd5e1; margin: 6px 0; padding-left: 10px; }
+.designer-field { border: 1px solid #cbd5e1; border-radius: 6px; margin: 8px 0; padding: 8px; }
+.designer-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
+.designer-field textarea { width: 100%; }
+.designer-row textarea { flex: 1 1 200px; width: auto; }
+.designer-preview { margin-top: 12px; padding: 10px; border: 1px dashed #94a3b8; border-radius: 6px; }
+.designer-error { color: #dc2626; font-size: 12.5px; margin-top: 6px; }
 .form-notes { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: var(--text-secondary); }
 

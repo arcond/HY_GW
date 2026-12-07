@@ -496,4 +496,26 @@ class ApprovalLineEditorIT {
             assertThat(rs.getString(1)).isEqualTo("급한 일정입니다.");
         }
     }
+
+    @Test @Order(11)
+    void 관리자가_만든_표_양식으로_문서를_상신한다() throws Exception {
+        Map<String, Object> schema = Map.of("fields", List.of(Map.of("key", "card", "label", "명함", "type", "grid", "required", true,
+            "rows", List.of("이름", "부서"), "columns", List.of("한글", "영문"))));
+        Map<String, Object> create = Map.of("formCode", "GRID_IT", "formName", "표 시험", "schema", schema, "categoryCode", "HR");
+        mvc.perform(postJson("/admin/approval-forms", create).with(staffKr())).andExpect(status().isForbidden());
+        json(postJson("/admin/approval-forms", Map.of("formCode", "GRID_BAD", "formName", "x", "schema", schema, "categoryCode", "NOPE")).with(adminKr()), 400);
+        long formId = json(postJson("/admin/approval-forms", create).with(adminKr()), 200).get("formId").asLong();
+
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("formId", formId);
+        body.put("title", "명함 신청");
+        body.put("line", List.of(e("APPROVAL", "admin.kr")));
+        body.put("fields", Map.of("card", Map.of("9", Map.of("0", "x"))));
+        json(postJson("/approvals/documents", body).with(staffKr()), 400);
+        body.put("fields", Map.of("card", Map.of("0", Map.of("0", "홍길동"))));
+        long docId = json(postJson("/approvals/documents", body).with(staffKr()), 200).get("docId").asLong();
+        JsonNode payload = om.readTree(myDoc(docId).get("payload_json").asText());
+        assertThat(payload.at("/fields/card/0/0").asText()).isEqualTo("홍길동");
+        assertThat(payload.at("/fieldDefs/0/type").asText()).isEqualTo("grid");
+    }
 }
