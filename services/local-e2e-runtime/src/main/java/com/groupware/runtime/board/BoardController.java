@@ -37,6 +37,7 @@ public class BoardController {
     private static final String SECRET_COMMENT_MASK = "비밀 댓글입니다.";
     private static final String CONFIDENTIAL_MASK = "[대외비] 정규직 + 사내망/VPN 접속 시에만 본문을 열람할 수 있습니다.";
     private static final String CONFIDENTIAL_ATTACHMENT_MASK = "[대외비 첨부파일]";
+    private static final String CONFIDENTIAL_COMMENT_MASK = "[대외비 댓글]";
 
     /** 게시판 역할 지정에 허용되는 값 (임의 문자열 저장 차단) */
     private static final Set<String> BOARD_ROLE_VALUES = Set.of("EMPLOYEE", "DEPT_HEAD", "ENTITY_HEAD", "HR_ADMIN", "SYSTEM_ADMIN");
@@ -300,6 +301,14 @@ public class BoardController {
         rlsAudit.applyRls(ctx);
         // 볼 수 있는(소유·ALL·공유) 게시판의 삭제되지 않은 게시글에만 댓글 허용 — 그 외는 존재 여부도 노출하지 않음(404)
         Map<String, Object> post = access.requireVisiblePost(ctx, postId);
+        // 댓글도 게시판 쓰기 역할(write_roles)이 있어야 한다 (글쓰기와 같은 규칙)
+        if (!Boolean.TRUE.equals(post.get("can_write"))) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "이 게시판에 댓글을 쓸 권한이 없습니다.");
+        }
+        // 대외비 글을 열람할 수 없는 사람(정규직+사내망 밖)은 댓글도 쓸 수 없다
+        if ("CONFIDENTIAL".equals(post.get("security_level")) && !SecurityLevels.canViewConfidential(ctx)) {
+            throw new ResponseStatusException(HttpStatus.FORBIDDEN, "대외비 게시글은 정규직 + 사내망/VPN 접속 시에만 댓글을 쓸 수 있습니다.");
+        }
         boolean secret = Boolean.TRUE.equals(req.get("isSecret"));
         if (secret && !Boolean.TRUE.equals(post.get("allow_secret_comment"))) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "이 게시판은 비밀댓글을 허용하지 않습니다.");
@@ -390,7 +399,10 @@ public class BoardController {
         );
         // 비밀댓글: 댓글 작성자·게시글 작성자·시스템 관리자만 내용 열람. 그 외에는 서버에서 내용을 지운다.
         for (Map<String, Object> c : comments) {
-            if (Boolean.TRUE.equals(c.get("is_secret")) && !canReadSecretComment(ctx, String.valueOf(c.get("author_user_id")), postAuthor)) {
+            // 대외비 글의 댓글은 본문과 같은 조건으로 가린다 (댓글로 본문 내용이 새는 것 차단)
+            if (maskConfidential) {
+                c.put("content", CONFIDENTIAL_COMMENT_MASK);
+            } else if (Boolean.TRUE.equals(c.get("is_secret")) && !canReadSecretComment(ctx, String.valueOf(c.get("author_user_id")), postAuthor)) {
                 c.put("content", SECRET_COMMENT_MASK);
                 c.put("author_user_id", "익명");
             }

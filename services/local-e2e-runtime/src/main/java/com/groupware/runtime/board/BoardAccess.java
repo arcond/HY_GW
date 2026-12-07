@@ -57,16 +57,16 @@ public class BoardAccess {
 
     /**
      * 볼 수 있는(소유·ALL·공유) 게시판에 속한, 삭제되지 않은 게시글이면 행을 돌려준다. 아니면 404.
-     * 반환 컬럼: post_id, board_id, company_code, author_user_id, security_level, allow_secret_comment, allow_attachment
+     * 반환 컬럼: post_id, board_id, company_code, author_user_id, security_level, allow_secret_comment, allow_attachment, can_write
      */
     public Map<String, Object> requireVisiblePost(AuthContext ctx, Long postId) {
         List<Map<String, Object>> posts = jdbc.queryForList(
             "SELECT p.post_id, p.board_id, p.company_code, p.author_user_id, p.security_level, " +
-            "m.allow_secret_comment, m.allow_attachment " +
+            "m.allow_secret_comment, m.allow_attachment, (m.write_roles && string_to_array(?, ',') OR ?) AS can_write " +
             "FROM board_posts p JOIN board_masters m ON m.board_id = p.board_id AND m.active_yn = TRUE " +
             "WHERE p.post_id = ? AND p.deleted_at_utc IS NULL AND " + BOARD_VISIBLE_M + " " +
             "AND (m.read_roles && string_to_array(?, ',') OR ?)",
-            postId, ctx.activeCompanyCode(), roleCsv(ctx), isSystemAdmin(ctx)
+            roleCsv(ctx), isSystemAdmin(ctx), postId, ctx.activeCompanyCode(), roleCsv(ctx), isSystemAdmin(ctx)
         );
         if (posts.isEmpty()) {
             throw new ResponseStatusException(HttpStatus.NOT_FOUND, "게시글을 찾을 수 없습니다.");
