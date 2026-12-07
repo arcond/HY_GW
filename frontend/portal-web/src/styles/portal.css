@@ -124,6 +124,7 @@ body {
 .btn-warning { background: var(--warning); color: #fff; border-color: var(--warning); }
 .btn-danger { background: var(--danger); color: #fff; border-color: var(--danger); }
 .btn-sm { padding: 5px 10px; font-size: 12px; }
+.btn:disabled, .btn:disabled:hover { opacity: .45; cursor: not-allowed; }
 
 .badge {
   display: inline-block; padding: 2px 8px; border-radius: 999px;
