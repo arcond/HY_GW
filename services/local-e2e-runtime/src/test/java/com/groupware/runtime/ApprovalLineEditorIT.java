@@ -229,7 +229,13 @@ class ApprovalLineEditorIT {
         decide(docId, "APPROVE", ceoKr(), 403);
         assertThat(decide(docId, "APPROVE", a1(), 200).get("stepStatus").asText()).isEqualTo("AGREED");
         assertThat(decide(docId, "APPROVE", ceoKr(), 200).get("status").asText()).isEqualTo("APPROVED");
-        assertThat(myDoc(docId).get("status").asText()).isEqualTo("APPROVED");
+        JsonNode done = myDoc(docId);
+        assertThat(done.get("status").asText()).isEqualTo("APPROVED");
+        // 결재 문서 화면(결재란·결재선 패널)이 쓰는 이름·소속
+        assertThat(done.get("drafter_name").asText()).isEqualTo("박사원");
+        assertThat(done.get("dept_name").asText()).isEqualTo("글로벌IT팀");
+        assertThat(done.get("steps").get(0).get("approver_name").asText()).isEqualTo("김관리자 (겸직)");
+        assertThat(done.get("steps").get(0).get("approver_dept").asText()).isEqualTo("글로벌IT팀");
     }
 
     // ---------------------------------------------------------------- 2. 병렬 합의

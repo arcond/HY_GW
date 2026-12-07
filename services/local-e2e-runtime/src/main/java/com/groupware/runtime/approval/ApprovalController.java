@@ -225,16 +225,24 @@ public class ApprovalController {
         }
         List<Map<String, Object>> docs = jdbc.queryForList(
             "SELECT d.doc_id, d.doc_no, d.company_code, d.dept_id, d.form_id, f.form_name, d.drafter_user_id, d.title, " +
-            "d.payload_json::text AS payload_json, d.security_level, d.status, d.is_urgent, d.current_step_order, d.created_at_utc, d.completed_at_utc " +
+            "d.payload_json::text AS payload_json, d.security_level, d.status, d.is_urgent, d.current_step_order, d.created_at_utc, d.completed_at_utc, " +
+            "u.full_name AS drafter_name, u.position_title AS drafter_title, dd.dept_name " +
             "FROM approval_documents d JOIN approval_form_templates f ON d.form_id = f.form_id " +
+            "LEFT JOIN erp_users u ON u.user_id = d.drafter_user_id LEFT JOIN erp_departments dd ON dd.dept_id = d.dept_id " +
             "WHERE d.company_code = ? AND " + bindSql(condition) + " ORDER BY d.doc_id DESC LIMIT 200",
             bindArgs(ctx, condition)
         );
         for (Map<String, Object> doc : docs) {
             Long docId = ((Number) doc.get("doc_id")).longValue();
             List<Map<String, Object>> steps = jdbc.queryForList(
-                "SELECT step_order, approver_user_id, acted_by_user_id, step_type, decision_status, comment, decided_at_utc " +
-                "FROM approval_line_steps WHERE doc_id = ? ORDER BY step_order ASC, step_id ASC",
+                "SELECT s.step_order, s.approver_user_id, s.acted_by_user_id, s.step_type, s.decision_status, s.comment, s.decided_at_utc, " +
+                "u.full_name AS approver_name, u.position_title AS approver_title, " +
+                // 결재자 소속 (현재 유효한 배정, 주 소속 먼저) — 결재란·결재선 패널 표시용
+                "(SELECT ed.dept_name FROM user_dept_assignments a JOIN erp_departments ed ON ed.dept_id = a.dept_id " +
+                "  WHERE a.user_id = s.approver_user_id AND a.valid_from_utc <= NOW() AND (a.valid_to_utc IS NULL OR a.valid_to_utc > NOW()) " +
+                "  ORDER BY a.is_primary DESC, a.dept_id LIMIT 1) AS approver_dept " +
+                "FROM approval_line_steps s LEFT JOIN erp_users u ON u.user_id = s.approver_user_id " +
+                "WHERE s.doc_id = ? ORDER BY s.step_order ASC, s.step_id ASC",
                 docId
             );
             doc.put("steps", steps);

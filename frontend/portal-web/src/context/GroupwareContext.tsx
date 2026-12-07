@@ -85,6 +85,9 @@ export interface ApprovalStep {
   actedBy?: string;
   comment?: string;
   decidedAtUtc?: string;
+  /** 결재자 직위·소속 (결재란·결재선 패널 표시용, ERP 사용자에 없으면 빈 값) */
+  approverTitle: string;
+  approverDept: string;
 }
 
 export interface ApprovalDocument {
@@ -99,6 +102,7 @@ export interface ApprovalDocument {
   formId: number;
   formName: string;
   drafterName: string;
+  drafterTitle: string;
   title: string;
   content: string;
   /** 구조화 양식 항목 값 (서버가 정규화, 기간에는 서버가 센 사용일수 days) */
@@ -112,6 +116,8 @@ export interface ApprovalDocument {
   currentStepOrder: number;
   steps: ApprovalStep[];
   createdAtUtc: string;
+  /** 완료(승인·반려) 시각 */
+  completedAtUtc: string | null;
   /** 서버가 대외비 조건 밖이라 제목·내용을 가린 문서 */
   masked: boolean;
   attachments: { fileId: number; originalName: string; fileSizeBytes: number }[];
@@ -409,10 +415,11 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     urgent: Boolean(d.is_urgent),
     draftLine,
     companyCode: String(d.company_code) as CompanyCode,
-    deptName: String(d.dept_id),
+    deptName: String(d.dept_name ?? d.dept_id),
     formId: Number(d.form_id),
     formName: String(d.form_name),
-    drafterName: String(d.drafter_user_id),
+    drafterName: String(d.drafter_name ?? d.drafter_user_id),
+    drafterTitle: d.drafter_title ? String(d.drafter_title) : "",
     title: String(d.title),
     content: contentText,
     fields,
@@ -422,6 +429,7 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     status: String(d.status) as ApprovalDocument["status"],
     currentStepOrder: Number(d.current_step_order),
     createdAtUtc: String(d.created_at_utc),
+    completedAtUtc: d.completed_at_utc ? String(d.completed_at_utc) : null,
     masked: Boolean(d.masked),
     attachments: ((Array.isArray(d.attachments) ? d.attachments : []) as Record<string, unknown>[]).map((a) => ({
       fileId: Number(a.file_id),
@@ -431,7 +439,9 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     steps: rawSteps.map((s) => ({
       stepOrder: Number(s.step_order),
       approverId: String(s.approver_user_id),
-      approverName: String(s.approver_user_id),
+      approverName: String(s.approver_name ?? s.approver_user_id),
+      approverTitle: s.approver_title ? String(s.approver_title) : "",
+      approverDept: s.approver_dept ? String(s.approver_dept) : "",
       role: String(s.step_type),
       stepType: (String(s.step_type || "APPROVAL") as ApprovalStepType),
       decisionStatus: String(s.decision_status) as ApprovalStep["decisionStatus"],
