@@ -334,6 +334,10 @@ class ErpDirectorySyncIT {
             ps.executeQuery();
         }
 
+        // ERP 에도 같은 이름의 사업장(+하위 부서)이 있으면 명부 쪽만 보인다
+        exec("INSERT INTO erp_departments (dept_id, company_code, dept_name, sync_source) VALUES ('ERP-SITE', 'KR', '해외(사업장)', 'ERP')");
+        exec("INSERT INTO erp_departments (dept_id, company_code, dept_name, parent_dept_id, sync_source) VALUES ('ERP-SITE1', 'KR', '해외', 'ERP-SITE', 'ERP')");
+
         JsonNode chart = json(get("/bff/v1/org/chart").with(user("E200", "EMPLOYEE")), 200);
         List<String> depts = new ArrayList<>();
         chart.get("departments").forEach(d -> depts.add(d.get("dept_id").asText()));

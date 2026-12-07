@@ -9,14 +9,18 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
 
 /**
  * [조직도] 회사 전체 조직도 (사이드 메뉴 "조직도" 창).
  * - 본사: ERP 동기화 부서·직원 (sync_source = 'ERP'). 시드·데모 사용자는 넣지 않는다.
  * - 해외 사업장: 조직도 보조 명부(infra/db/16_org_directory.sql)의 show_in_chart 부서·구성원 (표시 전용).
  * - 본사 직원의 연락처·순서는 보조 명부에서 이름+부서명이 하나로 맞을 때만 붙인다.
+ * - ERP 에도 같은 이름의 최상위 단위(예: 중국(사업장))가 있으면 명부 쪽만 보인다 (ERP 쪽은 거의 비어 있어 두 번 보이지 않게).
  */
 @RestController
 @RequestMapping("/bff/v1/org")
@@ -58,8 +62,21 @@ public class OrgChartController {
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "USER_PROFILE", action = "READ")
     public Map<String, Object> chart(AuthContext ctx) {
-        List<Map<String, Object>> depts = new ArrayList<>(jdbc.queryForList(ERP_DEPTS));
-        depts.addAll(jdbc.queryForList(SITE_DEPTS));
-        return Map.of("departments", depts, "people", jdbc.queryForList(PEOPLE));
+        List<Map<String, Object>> erp = jdbc.queryForList(ERP_DEPTS);
+        List<Map<String, Object>> sites = jdbc.queryForList(SITE_DEPTS);
+        Set<Object> siteRoots = new HashSet<>();
+        sites.stream().filter(d -> d.get("parent_dept_id") == null).forEach(d -> siteRoots.add(d.get("dept_name")));
+        Set<Object> hidden = new HashSet<>();
+        erp.stream().filter(d -> d.get("parent_dept_id") == null && siteRoots.contains(d.get("dept_name")))
+            .forEach(d -> hidden.add(d.get("dept_id")));
+        for (int before = -1; before != hidden.size(); ) { // 숨긴 단위의 하위 부서까지
+            before = hidden.size();
+            erp.stream().filter(d -> hidden.contains(d.get("parent_dept_id"))).forEach(d -> hidden.add(d.get("dept_id")));
+        }
+        List<Map<String, Object>> depts = new ArrayList<>(erp.stream().filter(d -> !hidden.contains(d.get("dept_id"))).toList());
+        depts.addAll(sites);
+        List<Map<String, Object>> people = jdbc.queryForList(PEOPLE).stream()
+            .filter(p -> !hidden.contains(Objects.requireNonNull(p.get("dept_id")))).toList();
+        return Map.of("departments", depts, "people", people);
     }
 }
