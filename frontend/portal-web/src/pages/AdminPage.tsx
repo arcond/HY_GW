@@ -74,15 +74,21 @@ const FormsAdmin: React.FC = () => {
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  /** 마지막으로 불러오거나 저장한 상태 (바뀐 게 있는지 비교용) */
+  const [base, setBase] = useState("");
+  const dirty = draft != null && JSON.stringify(draft) !== base;
+  const leaveOk = () => !dirty || confirm("저장하지 않은 변경이 있습니다. 버리고 이동할까요?");
+  const load = (d: FormDraft | null) => { setDraft(d); setBase(d ? JSON.stringify(d) : ""); setError(""); };
 
   const open = (f: ApprovalFormTemplate) => {
-    setNotice(""); setError("");
-    setDraft({
+    setNotice("");
+    load({
       formId: f.formId, companyCode: f.companyCode, formCode: f.formCode, formName: f.formName,
       workflowType: f.workflowType, minSecurityLevel: f.minSecurityLevel, steps: f.defaultSteps,
       design: designFromForm(f, categories.find((c) => c.categoryName === f.category)?.categoryCode ?? ""),
     });
   };
+  const pick = (f: ApprovalFormTemplate) => { if (draft?.formId !== f.formId && leaveOk()) open(f); };
   const set = (patch: Partial<FormDraft>) => { if (draft) { setDraft({ ...draft, ...patch }); setNotice(""); } };
   const current = draft?.formId != null ? forms.find((f) => f.formId === draft.formId) : undefined;
 
@@ -100,7 +106,7 @@ const FormsAdmin: React.FC = () => {
           category: categories.find((c) => c.categoryCode === draft.design.categoryCode)?.categoryName ?? "일반",
           workflowType: draft.workflowType, slaHours: SLA_HOURS[draft.workflowType], minSecurityLevel: draft.minSecurityLevel, defaultSteps: steps,
         });
-        setDraft(null);
+        load(null);
         setNotice(`"${draft.formName.trim()}" 양식을 추가했습니다. 전자결재 > 새 결재 진행에서 바로 쓸 수 있습니다.`);
       } else {
         // 항목을 모두 지우고 저장하면 항목 없는 자유 양식으로 돌아가므로 빈 schema 를 보낸다
@@ -108,6 +114,7 @@ const FormsAdmin: React.FC = () => {
           ...payload, schema: payload.schema ?? { fields: [] },
           formName: draft.formName.trim(), workflowType: draft.workflowType, minSecurityLevel: draft.minSecurityLevel, defaultSteps: steps,
         });
+        setBase(JSON.stringify(draft));
         setNotice("저장했습니다.");
       }
       setError("");
@@ -118,6 +125,13 @@ const FormsAdmin: React.FC = () => {
     }
   };
 
+  const actions = draft && (
+    <div className="admin-form-actions">
+      <button type="button" className="btn btn-primary" disabled={saving || (draft.formId != null && !dirty)} onClick={() => void save()}>{draft.formId == null ? "양식 추가" : "저장"}</button>
+      <button type="button" className="btn" disabled={saving || (current != null && !dirty)} onClick={() => (current ? open(current) : load(null))}>{current ? "되돌리기" : "취소"}</button>
+    </div>
+  );
+
   const needle = q.trim().toLowerCase();
   const shown = forms.filter((f) => !needle || `${f.formName} ${f.formCode}`.toLowerCase().includes(needle));
   const groups = [...new Set(shown.map((f) => f.category))];
@@ -127,14 +141,14 @@ const FormsAdmin: React.FC = () => {
       <div className="card admin-form-list">
         <div style={{ display: "flex", gap: 6 }}>
           <input aria-label="양식 검색" placeholder="양식 이름·코드 검색" value={q} onChange={(e) => setQ(e.target.value)} style={{ flex: 1, minWidth: 0 }} />
-          <button type="button" className="btn btn-primary btn-sm" onClick={() => { setNotice(""); setError(""); setDraft(newDraft()); }}>+ 새 양식</button>
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => { if (leaveOk()) { setNotice(""); load(newDraft()); } }}>+ 새 양식</button>
         </div>
         {groups.length === 0 && <p className="appr-side-empty">양식이 없습니다.</p>}
         {groups.map((cat) => (
           <div key={cat}>
             <div className="admin-form-cat">{cat}</div>
             {shown.filter((f) => f.category === cat).map((f) => (
-              <button key={f.formId} type="button" className={`admin-form-item ${draft?.formId === f.formId ? "active" : ""}`} onClick={() => open(f)}>
+              <button key={f.formId} type="button" className={`admin-form-item ${draft?.formId === f.formId ? "active" : ""}`} onClick={() => pick(f)}>
                 {f.formName} <small className="badge badge-slate">{f.companyCode}</small>
               </button>
             ))}
@@ -148,7 +162,11 @@ const FormsAdmin: React.FC = () => {
           <p className="appr-side-empty">왼쪽에서 양식을 고르면 여기서 바로 보고 고칠 수 있습니다. 새 양식은 "+ 새 양식"을 누르세요.</p>
         ) : (
           <>
-            <div className="card-header"><span className="card-title">{draft.formId == null ? "새 결재 양식" : current?.formName ?? draft.formName}</span></div>
+            <div className="card-header">
+              <span className="card-title">{draft.formId == null ? "새 결재 양식" : current?.formName ?? draft.formName}
+                {dirty && <span className="badge badge-amber" style={{ marginLeft: 8 }}>저장 안 됨</span>}</span>
+              {actions}
+            </div>
             <div className="form-grid">
               <div className="field">
                 <label htmlFor="af-company">적용 법인</label>
@@ -191,10 +209,7 @@ const FormsAdmin: React.FC = () => {
               <FormDesigner value={draft.design} onChange={(design) => set({ design })} categories={categories} />
             </div>
             {error && <div role="alert" className="designer-error">{error}</div>}
-            <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
-              <button type="button" className="btn btn-primary" disabled={saving} onClick={() => void save()}>{draft.formId == null ? "양식 추가" : "저장"}</button>
-              <button type="button" className="btn" disabled={saving} onClick={() => (current ? open(current) : setDraft(null))}>{current ? "되돌리기" : "취소"}</button>
-            </div>
+            <div style={{ marginTop: 10 }}>{actions}</div>
           </>
         )}
       </div>
