@@ -29,14 +29,25 @@ export interface ApprovalFormTemplate {
 export interface FormFieldDef {
   key: string;
   label: string;
-  type: "text" | "textarea" | "select" | "dateRange";
+  type: "text" | "textarea" | "select" | "dateRange" | "richtext" | "grid" | "cascade";
   required?: boolean;
+  /** 연속된 inline 항목은 가로 표 한 줄로 */
+  inline?: boolean;
+  rows?: string[];
+  columns?: string[];
+  levels?: string[];
+  tree?: CascadeNode[];
   options?: string[];
   countDays?: boolean;
   halfDayField?: string;
   halfDayOptions?: string[];
 }
-export type FormFieldValues = Record<string, string | { from?: string; to?: string; days?: number }>;
+export interface CascadeNode { label: string; children?: CascadeNode[] }
+/** 값: 글/선택은 문자열, 기간은 {from,to,days}, 연결 목록은 고른 라벨 배열, 표는 {행번호:{열번호:글}} */
+export type FormFieldValues = Record<string, string | string[] | { from?: string; to?: string; days?: number } | Record<string, Record<string, string>>>;
+export interface FormCategory { categoryCode: string; categoryName: string; sortOrder: number }
+/** 관리자가 보내는 양식 설계: schema 는 서버 schema_json 모양, categoryCode 는 분류 코드 */
+export interface FormDesignPayload { schema?: { retentionYears?: number; notes?: string[]; fields: FormFieldDef[] }; categoryCode?: string }
 
 /** 서버가 정하는 양식 정보 (관리자 양식 추가 요청에는 없다) */
 type FormSchemaKeys = "categorySort" | "retentionYears" | "fields" | "notes";
@@ -88,6 +99,8 @@ export interface ApprovalDocument {
   content: string;
   /** 구조화 양식 항목 값 (서버가 정규화, 기간에는 서버가 센 사용일수 days) */
   fields: FormFieldValues;
+  /** 기안 때 서버가 저장한 항목 정의 (양식을 나중에 고쳐도 옛 문서가 깨지지 않게). 없으면 양식의 현재 항목 */
+  fieldDefs?: FormFieldDef[];
   /** 상신 때 남긴 기안의견 */
   opinion: string;
   securityLevel: SecurityLevel;
@@ -242,9 +255,10 @@ interface GroupwareContextValue {
   formatUtcToLocal: (utcIso: string) => string;
 
   forms: ApprovalFormTemplate[];
-  addApprovalForm: (f: Omit<ApprovalFormTemplate, "formId" | FormSchemaKeys>) => Promise<void>;
+  addApprovalForm: (f: Omit<ApprovalFormTemplate, "formId" | FormSchemaKeys> & FormDesignPayload) => Promise<void>;
+  loadFormCategories: () => Promise<FormCategory[]>;
   /** 관리자: 양식 이름·기본 결재선 등 수정. 서버가 거부하면 오류를 던진다 */
-  updateApprovalForm: (formId: number, patch: Partial<Pick<ApprovalFormTemplate, "formName" | "workflowType" | "minSecurityLevel" | "defaultSteps">>) => Promise<void>;
+  updateApprovalForm: (formId: number, patch: Partial<Pick<ApprovalFormTemplate, "formName" | "workflowType" | "minSecurityLevel" | "defaultSteps">> & FormDesignPayload) => Promise<void>;
   loadOrg: () => Promise<OrgTree>;
   /** 양식 기본 결재선을 로그인 사용자 기준 실제 사람으로 */
   loadDefaultLine: (formId: number) => Promise<LineEntry[]>;
@@ -364,12 +378,14 @@ const mapPostDetail = (p: Record<string, unknown>): BoardPost => {
 const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
   let contentText = "";
   let fields: FormFieldValues = {};
+  let fieldDefs: FormFieldDef[] | undefined;
   let opinion = "";
   let draftLine: ApprovalDocument["draftLine"];
   try {
     const parsed = JSON.parse(String(d.payload_json || "{}"));
     contentText = parsed.content || "";
     fields = parsed.fields && typeof parsed.fields === "object" ? parsed.fields : {};
+    if (Array.isArray(parsed.fieldDefs)) fieldDefs = parsed.fieldDefs.filter((f: unknown) => f && typeof f === "object");
     opinion = typeof parsed.opinion === "string" ? parsed.opinion : "";
     const l = parsed.draftLine;
     if (l) {
@@ -395,6 +411,7 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     title: String(d.title),
     content: contentText,
     fields,
+    fieldDefs,
     opinion,
     securityLevel: String(d.security_level) as SecurityLevel,
     status: String(d.status) as ApprovalDocument["status"],
@@ -620,7 +637,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     }
   };
 
-  const addApprovalForm = async (f: Omit<ApprovalFormTemplate, "formId" | FormSchemaKeys>) => {
+  const addApprovalForm: GroupwareContextValue["addApprovalForm"] = async (f) => {
     await api("/admin/approval-forms", { method: "POST", body: JSON.stringify(f) });
     await refreshAll();
   };
@@ -629,6 +646,11 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     await api(`/admin/approval-forms/${formId}`, { method: "PUT", body: JSON.stringify(patch) });
     await refreshAll();
   };
+
+  const loadFormCategories = useCallback(async (): Promise<FormCategory[]> =>
+    (await api<Record<string, unknown>[]>("/admin/approval-form-categories")).map((c) => ({
+      categoryCode: String(c.categoryCode), categoryName: String(c.categoryName), sortOrder: Number(c.sortOrder ?? 99),
+    })), [api]);
 
   const loadOrg = useCallback(async (): Promise<OrgTree> => {
     const r = await api<{ departments: Record<string, unknown>[]; members: Record<string, unknown>[] }>("/approvals/org");
@@ -866,7 +888,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       backendConnected, currentUser, activeCompany, setActiveCompany, allowedCompanies, activeRole,
       internalNetwork, logout, userId, userName,
       signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
-      forms, addApprovalForm, updateApprovalForm, loadOrg, loadDefaultLine, loadMyLines, saveMyLine, deleteMyLine, documents, draftDocument, updateDraft, discardDraft,
+      forms, addApprovalForm, updateApprovalForm, loadFormCategories, loadOrg, loadDefaultLine, loadMyLines, saveMyLine, deleteMyLine, documents, draftDocument, updateDraft, discardDraft,
       uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment, decideDocument, downloadApprovalPdf,
       approvalCounts, loadApprovalBox, markReferenceRead,
       boards, addBoard, recentPosts, recentPostsTotal, boardPage, loadBoardPosts, loadPostDetail, addPost, updatePost, deletePost,

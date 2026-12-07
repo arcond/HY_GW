@@ -10,6 +10,7 @@ dependencies {
     implementation 'org.springframework.boot:spring-boot-starter-aop'
     implementation 'org.springframework.boot:spring-boot-starter-oauth2-client'
     implementation 'com.github.librepdf:openpdf:2.0.3'
+    implementation 'org.jsoup:jsoup:1.18.3'
     runtimeOnly 'org.postgresql:postgresql'
     implementation project(':libs:common-authz')
 
