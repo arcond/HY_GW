@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# 조직도 CSV → 그룹웨어 조직도 보조 명부 (infra/db/16_org_directory.sql). 사용자가 sudo 로 실행한다.
+# 조직도 CSV → 그룹웨어 조직도 명부 (infra/db/16_org_directory.sql, 조직도의 기준). 사용자가 sudo 로 실행한다.
+# - 가져오는 순간 ERP 에 있는 직원을 "기존"으로 기록한다. 그 뒤 ERP 동기화로 새로 생긴 직원만 조직도에 더해진다.
 #   sudo bash ~/projects/hy-gw/deploy/hytest/erp-sync/run-org-import.sh <부서.csv> <구성원.csv> [--dry-run]
 # - CSV 에 개인정보(이름·연락처)가 있어 변환 결과는 임시 파일(0600)로만 두고 끝나면 지운다. 출력은 건수뿐이다.
 # - 반영은 gw_import_org_directory() 한 번 = 한 트랜잭션. 실패하면 아무것도 바뀌지 않는다. 다시 실행하면 통째로 바뀐다.

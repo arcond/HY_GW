@@ -317,41 +317,45 @@ class ErpDirectorySyncIT {
     }
 
     @Test @Order(9)
-    void 조직도는_ERP_본사와_명부의_해외사업장을_합치고_연락처는_이름과_부서가_맞을_때만_붙인다() throws Exception {
+    void 조직도는_명부가_기준이고_가져온_뒤_새로_생긴_ERP_직원만_더한다() throws Exception {
+        // 지금 ERP: E200(ERP-A), E900(ERP-ROOT) 재직, E100 퇴직. 명부에는 E200 과 명부에만 있는 두 사람.
         String dir = om.writeValueAsString(Map.of(
             "departments", List.of(
-                Map.of("id", "CSV-1", "name", "ERP-A1 name", "order", 0),
-                Map.of("id", "CSV-2", "name", "ERP-ROOT name", "order", 1),
-                Map.of("id", "CSV-3", "name", "ERP-A name", "order", 2),
-                Map.of("id", "CSV-9", "name", "해외(사업장)", "order", 3, "show", true)),
+                Map.of("id", "CSV-1", "name", "ERP-ROOT name", "order", 0),
+                Map.of("id", "CSV-2", "parent", "CSV-1", "name", "ERP-A name", "order", 1),
+                Map.of("id", "CSV-9", "name", "해외(사업장)", "order", 2)),
             "people", List.of(
-                Map.of("id", "CSV-p1", "dept", "CSV-3", "name", "E200 name", "email", "e200@corp.test", "ext", "1234", "order", 5),
-                Map.of("id", "CSV-p2", "dept", "CSV-2", "name", "E900 name", "ext", "1", "order", 6),
-                Map.of("id", "CSV-p3", "dept", "CSV-2", "name", "E900 name", "ext", "2", "order", 7),
+                Map.of("id", "CSV-p1", "dept", "CSV-2", "name", "E200 name", "ext", "1234", "order", 5),
+                Map.of("id", "CSV-p3", "dept", "CSV-1", "name", "명부만 회장", "title", "회장", "order", 1),
                 Map.of("id", "CSV-p9", "dept", "CSV-9", "name", "해외 직원", "title", "Staff", "mobile", "+00-1", "order", 9))));
         try (Connection c = ownerConnection(); PreparedStatement ps = c.prepareStatement("SELECT gw_import_org_directory(?::jsonb)")) {
             ps.setString(1, dir);
-            ps.executeQuery();
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                assertThat(om.readTree(rs.getString(1)).get("erp_baseline").asInt()).isEqualTo(3); // E100·E200·E900
+            }
         }
-
-        // ERP 에도 같은 이름의 사업장(+하위 부서)이 있으면 명부 쪽만 보인다
-        exec("INSERT INTO erp_departments (dept_id, company_code, dept_name, sync_source) VALUES ('ERP-SITE', 'KR', '해외(사업장)', 'ERP')");
-        exec("INSERT INTO erp_departments (dept_id, company_code, dept_name, parent_dept_id, sync_source) VALUES ('ERP-SITE1', 'KR', '해외', 'ERP-SITE', 'ERP')");
+        // 가져온 뒤 ERP 동기화로 들어온 신규 직원: ERP-A1(명부에 없는 이름) → 상위 ERP-A = 명부 CSV-2
+        exec("INSERT INTO erp_users (user_id, erp_emp_no, primary_company, full_name, work_email, account_status, sync_source) " +
+             "VALUES ('E300', 'E300', 'KR', 'E300 name', 'E300@erp.invalid', 'ACTIVE', 'ERP')");
+        exec("INSERT INTO user_dept_assignments (user_id, company_code, dept_id, position_role, is_primary) VALUES ('E300', 'KR', 'ERP-A1', 'EMPLOYEE', TRUE)");
 
         JsonNode chart = json(get("/bff/v1/org/chart").with(user("E200", "EMPLOYEE")), 200);
         List<String> depts = new ArrayList<>();
         chart.get("departments").forEach(d -> depts.add(d.get("dept_id").asText()));
-        // ERP 부서는 명부 순서(이름이 같은 부서), 맞는 이름이 없으면 뒤로. 표시 전용 사업장은 끝에. 시드 부서는 없다.
-        assertThat(depts).containsExactly("ERP-A1", "ERP-ROOT", "ERP-A", "CSV-9");
+        assertThat(depts).containsExactly("CSV-1", "CSV-2", "CSV-9"); // ERP 부서·시드 부서는 나오지 않는다
 
+        List<String> ids = new ArrayList<>();
         Map<String, JsonNode> people = new HashMap<>();
-        chart.get("people").forEach(p -> people.put(p.get("id").asText(), p));
-        assertThat(people.keySet()).containsExactlyInAnyOrder("E200", "E900", "CSV-p9");
-        assertThat(people.get("E200").get("ext").asText()).isEqualTo("1234");
-        assertThat(people.get("E200").get("email").asText()).isEqualTo("e200@corp.test"); // ERP 주소가 자리표시라 명부 주소
-        assertThat(people.get("E900").get("ext").isNull()).isTrue(); // 같은 부서에 동명이인 → 붙이지 않음
-        assertThat(people.get("CSV-p9").get("dept_id").asText()).isEqualTo("CSV-9");
-        assertThat(people.get("CSV-p9").get("emp_no").isNull()).isTrue();
+        chart.get("people").forEach(p -> { ids.add(p.get("id").asText()); people.put(p.get("id").asText(), p); });
+        // 명부 순서대로, 신규 ERP 직원은 끝에. E900 은 가져올 때 ERP 에 있었고 명부에 없어 빠진다.
+        assertThat(ids).containsExactly("CSV-p3", "CSV-p1", "CSV-p9", "E300");
+        assertThat(people.get("CSV-p1").get("emp_no").asText()).isEqualTo("E200"); // 이름+부서로 ERP 와 맞음
+        assertThat(people.get("CSV-p1").get("ext").asText()).isEqualTo("1234");
+        assertThat(people.get("CSV-p1").get("email").isNull()).isTrue(); // ERP 주소가 자리표시라 붙이지 않음
+        assertThat(people.get("CSV-p3").get("emp_no").isNull()).isTrue();
+        assertThat(people.get("E300").get("dept_id").asText()).isEqualTo("CSV-2");
+        assertThat(people.get("E300").get("email").isNull()).isTrue();
 
         try (Connection c = DriverManager.getConnection(POSTGRES.getJdbcUrl(), "gw_app", APP_DB_PASSWORD);
              PreparedStatement ps = c.prepareStatement("SELECT gw_import_org_directory(?::jsonb)")) {

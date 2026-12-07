@@ -16,16 +16,15 @@ def mem(uid, dept, name="이름"):
 
 
 class OrgCsvImportTests(unittest.TestCase):
-    def test_sites_subtree_is_shown_and_parents_kept(self):
-        p, s = build_payload(DEPTS, [mem("a", "2"), mem("b", "10")], ["해외(사업장)"])
-        shown = {d["id"] for d in p["departments"] if d["show"]}
-        self.assertEqual(shown, {"CSV-9", "CSV-10"})
+    def test_parents_and_file_order_kept(self):
+        p, s = build_payload(DEPTS, [mem("a", "2"), mem("b", "10")])
         self.assertEqual([d["parent"] for d in p["departments"]], [None, "CSV-1", None, "CSV-9"])
         self.assertEqual([d["order"] for d in p["departments"]], [0, 1, 2, 3])
-        self.assertEqual(s["people_shown"], 1)
+        self.assertEqual([x["order"] for x in p["people"]], [0, 1])
+        self.assertEqual(s["people"], 2)
 
     def test_concurrent_post_kept_duplicates_and_unknown_dept_skipped(self):
-        p, s = build_payload(DEPTS, [mem("a", "2"), mem("a", "10"), mem("a", "2"), mem("c", "77"), mem("", "2"), mem("d", "2", "")], [])
+        p, s = build_payload(DEPTS, [mem("a", "2"), mem("a", "10"), mem("a", "2"), mem("c", "77"), mem("", "2"), mem("d", "2", "")])
         self.assertEqual([(x["id"], x["dept"]) for x in p["people"]], [("CSV-a", "CSV-2"), ("CSV-a", "CSV-10")])
         self.assertEqual(s["skipped"], 4)
         self.assertEqual(p["people"][0]["ext"], "100")

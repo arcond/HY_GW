@@ -9,48 +9,58 @@ import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.util.ArrayList;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Objects;
-import java.util.Set;
 
 /**
  * [조직도] 회사 전체 조직도 (사이드 메뉴 "조직도" 창).
- * - 본사: ERP 동기화 부서·직원 (sync_source = 'ERP'). 시드·데모 사용자는 넣지 않는다.
- * - 해외 사업장: 조직도 보조 명부(infra/db/16_org_directory.sql)의 show_in_chart 부서·구성원 (표시 전용).
- * - 본사 직원의 연락처·순서는 보조 명부에서 이름+부서명이 하나로 맞을 때만 붙인다.
- * - ERP 에도 같은 이름의 최상위 단위(예: 중국(사업장))가 있으면 명부 쪽만 보인다 (ERP 쪽은 거의 비어 있어 두 번 보이지 않게).
+ * - 기준: 조직도 명부(infra/db/16_org_directory.sql, 기존 그룹웨어 CSV)의 부서·사람 전부. 표시 전용.
+ * - 명부 사람과 ERP 재직자가 이름+부서명으로 하나씩 맞으면 사번(과 명부에 없는 이메일)을 붙인다.
+ * - 명부를 가져온 뒤 ERP 동기화로 새로 생긴 재직자는 ERP 부서(없으면 상위 부서)와 이름이 같은 명부 부서에 더한다.
+ *   가져올 때 이미 ERP 에 있던 사람은 명부에 없으면 보이지 않는다 (ERP 에 그만둔 사람이 남아 있을 수 있음).
  */
 @RestController
 @RequestMapping("/bff/v1/org")
 public class OrgChartController {
 
-    private static final String ERP_DEPTS =
-        "SELECT d.dept_id, d.dept_name, d.parent_dept_id FROM erp_departments d " +
-        "LEFT JOIN (SELECT dept_name, min(sort_order) AS s FROM org_directory_depts WHERE NOT show_in_chart GROUP BY dept_name) o " +
-        "  ON o.dept_name = d.dept_name " +
-        "WHERE d.active_yn AND d.sync_source = 'ERP' ORDER BY o.s NULLS LAST, d.dept_id";
+    private static final String DEPTS =
+        "SELECT dept_id, dept_name, parent_dept_id FROM org_directory_depts ORDER BY sort_order";
 
-    private static final String SITE_DEPTS =
-        "SELECT dept_id, dept_name, parent_dept_id FROM org_directory_depts WHERE show_in_chart ORDER BY sort_order";
-
-    private static final String PEOPLE =
-        "WITH c AS (SELECT p.full_name, d.dept_name, p.work_email, p.ext_phone, p.mobile_phone, p.sort_order, " +
-        "                  count(*) OVER (PARTITION BY p.full_name, d.dept_name) AS n " +
-        "             FROM org_directory_people p JOIN org_directory_depts d ON d.dept_id = p.dept_id WHERE NOT d.show_in_chart) " +
-        "SELECT u.user_id AS id, a.dept_id, u.full_name AS name, u.position_title AS title, u.erp_emp_no AS emp_no, " +
-        "       CASE WHEN u.work_email LIKE '%@erp.invalid' THEN c.work_email ELSE u.work_email END AS email, " +
-        "       c.ext_phone AS ext, c.mobile_phone AS mobile, c.sort_order " +
-        "  FROM user_dept_assignments a JOIN erp_users u ON u.user_id = a.user_id " +
-        "  JOIN erp_departments d ON d.dept_id = a.dept_id AND d.active_yn AND d.sync_source = 'ERP' " +
-        "  LEFT JOIN c ON c.full_name = u.full_name AND c.dept_name = d.dept_name AND c.n = 1 " +
-        " WHERE a.position_role = 'EMPLOYEE' AND u.account_status = 'ACTIVE' AND u.sync_source = 'ERP' " +
+    /** ERP 재직자의 소속 부서 (EMPLOYEE 배정) */
+    private static final String ERP_MEMBERS =
+        "SELECT u.user_id, u.full_name, u.position_title, u.erp_emp_no, u.work_email, d.dept_id, d.dept_name " +
+        "  FROM erp_users u JOIN user_dept_assignments a ON a.user_id = u.user_id AND a.position_role = 'EMPLOYEE' " +
         "   AND a.valid_from_utc <= NOW() AND (a.valid_to_utc IS NULL OR a.valid_to_utc > NOW()) " +
-        "UNION ALL " +
-        "SELECT p.person_id, p.dept_id, p.full_name, p.position_title, NULL, p.work_email, p.ext_phone, p.mobile_phone, p.sort_order " +
-        "  FROM org_directory_people p JOIN org_directory_depts d ON d.dept_id = p.dept_id WHERE d.show_in_chart " +
-        "ORDER BY sort_order NULLS LAST, name, id";
+        "  JOIN erp_departments d ON d.dept_id = a.dept_id " +
+        " WHERE u.sync_source = 'ERP' AND u.account_status = 'ACTIVE'";
+
+    private static final String DIRECTORY_PEOPLE =
+        "WITH e AS (SELECT m.*, count(*) OVER (PARTITION BY m.full_name, m.dept_name) AS n FROM (" + ERP_MEMBERS + ") m), " +
+        "     c AS (SELECT p.*, d.dept_name, count(*) OVER (PARTITION BY p.full_name, d.dept_name) AS n " +
+        "             FROM org_directory_people p JOIN org_directory_depts d ON d.dept_id = p.dept_id) " +
+        "SELECT c.person_id AS id, c.dept_id, c.full_name AS name, c.position_title AS title, e.erp_emp_no AS emp_no, " +
+        "       COALESCE(c.work_email, CASE WHEN e.work_email NOT LIKE '%@erp.invalid' THEN e.work_email END) AS email, " +
+        "       c.ext_phone AS ext, c.mobile_phone AS mobile " +
+        "  FROM c LEFT JOIN e ON e.full_name = c.full_name AND e.dept_name = c.dept_name AND e.n = 1 AND c.n = 1 " +
+        " ORDER BY c.sort_order";
+
+    /** 신규 ERP 재직자: ERP 부서에서 위로 올라가며 이름이 같은 첫 명부 부서에 놓는다 */
+    private static final String NEW_ERP_PEOPLE =
+        "WITH RECURSIVE up AS (" +
+        "    SELECT m.user_id, m.dept_id, m.dept_name, 0 AS lvl FROM (" + ERP_MEMBERS + ") m " +
+        "     WHERE m.user_id NOT IN (SELECT user_id FROM org_directory_erp_baseline) " +
+        "       AND EXISTS (SELECT 1 FROM org_directory_erp_baseline) " + // 기준을 남기기 전(명부 가져오기 전)에는 아무도 신규가 아니다
+        "    UNION ALL " +
+        "    SELECT up.user_id, p.dept_id, p.dept_name, up.lvl + 1 FROM up " +
+        "      JOIN erp_departments c ON c.dept_id = up.dept_id JOIN erp_departments p ON p.dept_id = c.parent_dept_id " +
+        "     WHERE up.lvl < 20) " +
+        "SELECT * FROM (" +
+        "  SELECT DISTINCT ON (u.user_id) u.user_id AS id, od.dept_id, u.full_name AS name, u.position_title AS title, " +
+        "         u.erp_emp_no AS emp_no, CASE WHEN u.work_email NOT LIKE '%@erp.invalid' THEN u.work_email END AS email, " +
+        "         NULL AS ext, NULL AS mobile " +
+        "    FROM up JOIN erp_users u ON u.user_id = up.user_id JOIN org_directory_depts od ON od.dept_name = up.dept_name " +
+        "   ORDER BY u.user_id, up.lvl, od.sort_order) x " +
+        "ORDER BY name, id";
 
     private final JdbcTemplate jdbc;
 
@@ -62,21 +72,8 @@ public class OrgChartController {
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "USER_PROFILE", action = "READ")
     public Map<String, Object> chart(AuthContext ctx) {
-        List<Map<String, Object>> erp = jdbc.queryForList(ERP_DEPTS);
-        List<Map<String, Object>> sites = jdbc.queryForList(SITE_DEPTS);
-        Set<Object> siteRoots = new HashSet<>();
-        sites.stream().filter(d -> d.get("parent_dept_id") == null).forEach(d -> siteRoots.add(d.get("dept_name")));
-        Set<Object> hidden = new HashSet<>();
-        erp.stream().filter(d -> d.get("parent_dept_id") == null && siteRoots.contains(d.get("dept_name")))
-            .forEach(d -> hidden.add(d.get("dept_id")));
-        for (int before = -1; before != hidden.size(); ) { // 숨긴 단위의 하위 부서까지
-            before = hidden.size();
-            erp.stream().filter(d -> hidden.contains(d.get("parent_dept_id"))).forEach(d -> hidden.add(d.get("dept_id")));
-        }
-        List<Map<String, Object>> depts = new ArrayList<>(erp.stream().filter(d -> !hidden.contains(d.get("dept_id"))).toList());
-        depts.addAll(sites);
-        List<Map<String, Object>> people = jdbc.queryForList(PEOPLE).stream()
-            .filter(p -> !hidden.contains(Objects.requireNonNull(p.get("dept_id")))).toList();
-        return Map.of("departments", depts, "people", people);
+        List<Map<String, Object>> people = new ArrayList<>(jdbc.queryForList(DIRECTORY_PEOPLE));
+        people.addAll(jdbc.queryForList(NEW_ERP_PEOPLE));
+        return Map.of("departments", jdbc.queryForList(DEPTS), "people", people);
     }
 }
