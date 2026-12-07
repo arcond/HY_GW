@@ -711,6 +711,8 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     agreementMode: d.agreementMode,
     referenceUserIds: d.referenceUserIds,
     viewerUserIds: d.viewerUserIds,
+    fields: d.fields,
+    opinion: d.opinion,
     saveAsDraft: d.saveAsDraft,
   });
 
