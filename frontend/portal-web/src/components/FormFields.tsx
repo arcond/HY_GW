@@ -96,18 +96,19 @@ export const FormFieldsInput: React.FC<{
     const str = typeof v === "string" ? v : "";
     const range = (v && typeof v === "object" && !Array.isArray(v) ? v : {}) as Range;
     const half = isHalfDay(def, values);
+    // 같은 줄(inline) 묶음은 <label> 없이 표 머리글만 있으므로 입력칸마다 aria-label 로 이름을 붙인다
     switch (def.type) {
       case "select":
         return [(
-          <select id={id} value={str} onChange={(e) => set(def.key, e.target.value)}>
+          <select id={id} aria-label={def.label} value={str} onChange={(e) => set(def.key, e.target.value)}>
             <option value="">선택</option>
             {(def.options ?? []).map((o) => <option key={o} value={o}>{o}</option>)}
           </select>
         )];
       case "textarea":
-        return [<textarea id={id} value={str} onChange={(e) => set(def.key, e.target.value)} />];
+        return [<textarea id={id} aria-label={def.label} value={str} onChange={(e) => set(def.key, e.target.value)} />];
       case "text":
-        return [<input id={id} value={str} onChange={(e) => set(def.key, e.target.value)} />];
+        return [<input id={id} aria-label={def.label} value={str} onChange={(e) => set(def.key, e.target.value)} />];
       case "richtext":
         return [<RichTextEditor label={def.label} value={str} onChange={(html) => set(def.key, html)} />];
       case "grid":

@@ -125,7 +125,10 @@ jobs:
           test "$(curl -sk -o /dev/null -w '%{http_code}' -b gwtest=admin "$GW/")" = 200
           curl -sk -b gwtest=admin "$GW/" | grep -q 'src="/gw/assets/'
           curl -skI -b gwtest=admin "$GW/" | grep -qi "^content-security-policy: default-src 'self'"
-          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:8443/)" = 200
+          # 앱 진입은 매번 확인(no-cache), 빌드 파일은 오래 캐시 (배포 뒤 옛 앱이 남지 않게)
+          curl -skI -b gwtest=admin "$GW/" | grep -qi "^cache-control: no-cache"
+          asset=$(curl -sk -b gwtest=admin "$GW/" | grep -o '/gw/assets/[^"]*\.js' | head -1)
+          curl -skI -b gwtest=admin "https://localhost:8443$asset" | grep -qi "^cache-control: public, max-age=31536000, immutable"          test "$(curl -sk -o /dev/null -w '%{http_code}' https://localhost:8443/)" = 200
           test "$(curl -sk $INNER -o /dev/null -w '%{http_code}' "$GW/auth/admin/")" = 403
           test "$(curl -sk $INNER -o /dev/null -w '%{http_code}' "$GW/auth/realms/master/")" = 403
           test "$(curl -sk $INNER -o /dev/null -w '%{http_code}' "$GW/bff/v1/me")" = 401
