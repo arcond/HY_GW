@@ -515,7 +515,13 @@ class SecurityRegressionIT {
         assertThat(json(get("/bff/v1/boards").with(staffKr()), 200).toString()).doesNotContain("KR_LEADERS");
         mvc.perform(get("/bff/v1/boards/" + boardId + "/posts").with(staffKr())).andExpect(status().isNotFound());
         json(postJson("/boards/" + boardId + "/posts", Map.of("title", "x")).with(staffKr()), 404);
-        json(postJson("/boards/" + boardId + "/posts", Map.of("title", "lead")).with(ceoKr()), 200);
+        long leadPost = json(postJson("/boards/" + boardId + "/posts", Map.of("title", "lead")).with(ceoKr()), 200).get("postId").asLong();
+
+        // 댓글도 write_roles 를 따른다: 읽기만 되는 부서장(관리자 역할 없이)은 403, 쓰기 역할(법인장)은 200
+        RequestPostProcessor deptHeadOnly = user("admin.kr", "EMPLOYEE");
+        json(get("/bff/v1/boards/posts/" + leadPost).with(deptHeadOnly), 200);
+        json(postJson("/boards/posts/" + leadPost + "/comments", Map.of("content", "x")).with(deptHeadOnly), 403);
+        json(postJson("/boards/posts/" + leadPost + "/comments", Map.of("content", "ok")).with(ceoKr()), 200);
     }
 
     @Test @Order(22)
@@ -605,6 +611,14 @@ class SecurityRegressionIT {
 
         mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(ceoKr())).andExpect(status().isForbidden());
         mvc.perform(get("/bff/v1/boards/attachments/" + fileId).with(internal(ceoKr()))).andExpect(status().isOk());
+
+        // 대외비 글의 댓글: 조건 안(사내망)에서만 쓰고 보며, 조건 밖에서는 내용을 가린다
+        json(postJson("/boards/posts/" + postId + "/comments", Map.of("content", "합병가는_주당_만원")).with(internal(ceoKr())), 200);
+        json(postJson("/boards/posts/" + postId + "/comments", Map.of("content", "x")).with(ceoKr()), 403);
+        assertThat(json(get("/bff/v1/boards/posts/" + postId).with(ceoKr()), 200).get("comments").toString())
+            .doesNotContain("합병가는_주당_만원").contains("[대외비 댓글]");
+        assertThat(json(get("/bff/v1/boards/posts/" + postId).with(internal(ceoKr())), 200).get("comments").toString())
+            .contains("합병가는_주당_만원");
     }
 
     // ---------------------------------------------------------------- 게시판 목록/검색/조회수/수정/삭제/공유
