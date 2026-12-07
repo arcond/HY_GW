@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { CompanyCode, FormCategory, LineEntryType, OrgTree, SecurityLevel, TemplateStep, useGroupware } from "../context/GroupwareContext";
+import { ApprovalFormTemplate, CompanyCode, FormCategory, LineEntryType, OrgTree, SecurityLevel, TemplateStep, useGroupware } from "../context/GroupwareContext";
 import { memberLabel } from "../components/ApprovalLineDialog";
 import { FormDesign, FormDesigner, designFromForm, designToPayload, emptyDesign } from "../components/FormDesigner";
 
@@ -45,28 +45,166 @@ const TemplateStepsEditor: React.FC<{ steps: TemplateStep[]; onChange: (s: Templ
     );
   };
 
-/** [관리자 전용 콘솔] — 전자결재 양식·워크플로우 규칙 동적 추가 & 신규 게시판 동적 추가 */
-export const AdminPage: React.FC = () => {
-  const { activeRole, forms, addApprovalForm, updateApprovalForm, loadFormCategories, loadOrg, activeCompany, boards, addBoard } = useGroupware();
+type WorkflowType = ApprovalFormTemplate["workflowType"];
+const WF_LABEL: Record<WorkflowType, string> = { STANDARD: "일반 (처리 기한 24시간)", FAST_TRACK: "신속 (12시간)", CRITICAL: "중요 (48시간)" };
+const SLA_HOURS: Record<WorkflowType, number> = { STANDARD: 24, FAST_TRACK: 12, CRITICAL: 48 };
+const COMPANY_OPTIONS: [CompanyCode | "ALL", string][] = [
+  ["ALL", "전사 공통 (ALL)"], ["KR", "한국 본사 (KR)"], ["CN", "중국 법인 (CN)"], ["VN", "베트남 법인 (VN)"], ["ID", "인도네시아 법인 (ID)"],
+];
+
+/** 편집 중인 양식 (formId 가 null 이면 새 양식) */
+interface FormDraft {
+  formId: number | null; companyCode: CompanyCode | "ALL"; formCode: string; formName: string;
+  workflowType: WorkflowType; minSecurityLevel: SecurityLevel; steps: TemplateStep[]; design: FormDesign;
+}
+const newDraft = (): FormDraft => ({
+  formId: null, companyCode: "ALL", formCode: "", formName: "", workflowType: "STANDARD", minSecurityLevel: "INTERNAL",
+  steps: DEFAULT_STEPS, design: emptyDesign(),
+});
+
+/** 결재양식 관리: 왼쪽 양식 목록에서 고르면 오른쪽에서 바로 보고 고친다 */
+const FormsAdmin: React.FC = () => {
+  const { forms, addApprovalForm, updateApprovalForm, loadFormCategories, loadOrg, activeCompany } = useGroupware();
   const [org, setOrg] = useState<OrgTree | null>(null);
-  useEffect(() => { if (activeRole === "SYSTEM_ADMIN") loadOrg().then(setOrg).catch(() => setOrg(null)); }, [activeRole, activeCompany, loadOrg]);
+  useEffect(() => { loadOrg().then(setOrg).catch(() => setOrg(null)); }, [activeCompany, loadOrg]);
   const [categories, setCategories] = useState<FormCategory[]>([]);
-  useEffect(() => { if (activeRole === "SYSTEM_ADMIN") loadFormCategories().then(setCategories).catch(() => setCategories([])); }, [activeRole, loadFormCategories]);
-  const [fDesign, setFDesign] = useState<FormDesign>(emptyDesign);
-  /** 항목(입력칸)을 고치는 중인 기존 양식 */
-  const [designing, setDesigning] = useState<{ formId: number; design: FormDesign; error: string } | null>(null);
-  const [fSteps, setFSteps] = useState<TemplateStep[]>(DEFAULT_STEPS);
-  /** 기본 결재선을 고치는 중인 기존 양식 */
-  const [editing, setEditing] = useState<{ formId: number; steps: TemplateStep[] } | null>(null);
+  useEffect(() => { loadFormCategories().then(setCategories).catch(() => setCategories([])); }, [loadFormCategories]);
+  const [q, setQ] = useState("");
+  const [draft, setDraft] = useState<FormDraft | null>(null);
+  const [notice, setNotice] = useState("");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
 
-  // 결재 양식 추가 폼
-  const [fCompany, setFCompany] = useState<CompanyCode | "ALL">("ALL");
-  const [fCode, setFCode] = useState("");
-  const [fName, setFName] = useState("");
-  const [fType, setFType] = useState<"STANDARD" | "FAST_TRACK" | "CRITICAL">("STANDARD");
-  const [fSec, setFSec] = useState<SecurityLevel>("INTERNAL");
+  const open = (f: ApprovalFormTemplate) => {
+    setNotice(""); setError("");
+    setDraft({
+      formId: f.formId, companyCode: f.companyCode, formCode: f.formCode, formName: f.formName,
+      workflowType: f.workflowType, minSecurityLevel: f.minSecurityLevel, steps: f.defaultSteps,
+      design: designFromForm(f, categories.find((c) => c.categoryName === f.category)?.categoryCode ?? ""),
+    });
+  };
+  const set = (patch: Partial<FormDraft>) => { if (draft) { setDraft({ ...draft, ...patch }); setNotice(""); } };
+  const current = draft?.formId != null ? forms.find((f) => f.formId === draft.formId) : undefined;
 
-  // 게시판 추가 폼
+  const save = async () => {
+    if (!draft) return;
+    if (!draft.formName.trim() || (draft.formId == null && !draft.formCode.trim())) { setError("양식 코드와 이름을 입력하세요."); return; }
+    const steps = draft.companyCode === "ALL" ? draft.steps.filter((st) => st.userId === undefined) : draft.steps;
+    if (!steps.some((st) => st.type === "APPROVAL")) { setError("기본 결재선에 결재 단계가 하나 이상 있어야 합니다."); return; }
+    setSaving(true);
+    try {
+      const payload = designToPayload(draft.design);
+      if (draft.formId == null) {
+        await addApprovalForm({
+          ...payload, companyCode: draft.companyCode, formCode: draft.formCode.trim().toUpperCase(), formName: draft.formName.trim(),
+          category: categories.find((c) => c.categoryCode === draft.design.categoryCode)?.categoryName ?? "일반",
+          workflowType: draft.workflowType, slaHours: SLA_HOURS[draft.workflowType], minSecurityLevel: draft.minSecurityLevel, defaultSteps: steps,
+        });
+        setDraft(null);
+        setNotice(`"${draft.formName.trim()}" 양식을 추가했습니다. 전자결재 > 새 결재 진행에서 바로 쓸 수 있습니다.`);
+      } else {
+        // 항목을 모두 지우고 저장하면 항목 없는 자유 양식으로 돌아가므로 빈 schema 를 보낸다
+        await updateApprovalForm(draft.formId, {
+          ...payload, schema: payload.schema ?? { fields: [] },
+          formName: draft.formName.trim(), workflowType: draft.workflowType, minSecurityLevel: draft.minSecurityLevel, defaultSteps: steps,
+        });
+        setNotice("저장했습니다.");
+      }
+      setError("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const needle = q.trim().toLowerCase();
+  const shown = forms.filter((f) => !needle || `${f.formName} ${f.formCode}`.toLowerCase().includes(needle));
+  const groups = [...new Set(shown.map((f) => f.category))];
+
+  return (
+    <div className="admin-forms">
+      <div className="card admin-form-list">
+        <div style={{ display: "flex", gap: 6 }}>
+          <input aria-label="양식 검색" placeholder="양식 이름·코드 검색" value={q} onChange={(e) => setQ(e.target.value)} style={{ flex: 1, minWidth: 0 }} />
+          <button type="button" className="btn btn-primary btn-sm" onClick={() => { setNotice(""); setError(""); setDraft(newDraft()); }}>+ 새 양식</button>
+        </div>
+        {groups.length === 0 && <p className="appr-side-empty">양식이 없습니다.</p>}
+        {groups.map((cat) => (
+          <div key={cat}>
+            <div className="admin-form-cat">{cat}</div>
+            {shown.filter((f) => f.category === cat).map((f) => (
+              <button key={f.formId} type="button" className={`admin-form-item ${draft?.formId === f.formId ? "active" : ""}`} onClick={() => open(f)}>
+                {f.formName} <small className="badge badge-slate">{f.companyCode}</small>
+              </button>
+            ))}
+          </div>
+        ))}
+      </div>
+
+      <div className="card">
+        {notice && <div className="admin-notice-ok" role="status">{notice}</div>}
+        {!draft ? (
+          <p className="appr-side-empty">왼쪽에서 양식을 고르면 여기서 바로 보고 고칠 수 있습니다. 새 양식은 "+ 새 양식"을 누르세요.</p>
+        ) : (
+          <>
+            <div className="card-header"><span className="card-title">{draft.formId == null ? "새 결재 양식" : current?.formName ?? draft.formName}</span></div>
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="af-company">적용 법인</label>
+                <select id="af-company" value={draft.companyCode} disabled={draft.formId != null}
+                  onChange={(e) => set({ companyCode: e.target.value as CompanyCode | "ALL" })}>
+                  {COMPANY_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
+                </select>
+              </div>
+              <div className="field">
+                <label htmlFor="af-code">양식 코드</label>
+                <input id="af-code" value={draft.formCode} disabled={draft.formId != null} placeholder="예: BIZ_TRIP" onChange={(e) => set({ formCode: e.target.value })} />
+              </div>
+            </div>
+            <div className="form-grid">
+              <div className="field">
+                <label htmlFor="af-name">양식 이름</label>
+                <input id="af-name" value={draft.formName} placeholder="예: 해외출장 신청서" onChange={(e) => set({ formName: e.target.value })} />
+              </div>
+              <div className="field">
+                <label htmlFor="af-wf">처리 기한</label>
+                <select id="af-wf" value={draft.workflowType} onChange={(e) => set({ workflowType: e.target.value as WorkflowType })}>
+                  {(Object.keys(WF_LABEL) as WorkflowType[]).map((k) => <option key={k} value={k}>{WF_LABEL[k]}</option>)}
+                </select>
+              </div>
+            </div>
+            <div className="field">
+              <label htmlFor="af-sec">최소 보안 등급</label>
+              <select id="af-sec" value={draft.minSecurityLevel} onChange={(e) => set({ minSecurityLevel: e.target.value as SecurityLevel })}>
+                <option value="PUBLIC">PUBLIC (일반)</option>
+                <option value="INTERNAL">INTERNAL (사내한)</option>
+                <option value="CONFIDENTIAL">CONFIDENTIAL (대외비)</option>
+              </select>
+            </div>
+            <div className="field">
+              <label>기본 결재선 (기안자가 상신할 때 바꿀 수 있음{draft.companyCode === "ALL" ? ", 전사 공통 양식은 역할만" : ""})</label>
+              <TemplateStepsEditor steps={draft.steps} onChange={(steps) => set({ steps })} allowPerson={draft.companyCode !== "ALL"} org={org} />
+            </div>
+            <div className="field">
+              <label>분류 · 입력 항목 (항목이 없으면 본문 입력 양식)</label>
+              <FormDesigner value={draft.design} onChange={(design) => set({ design })} categories={categories} />
+            </div>
+            {error && <div role="alert" className="designer-error">{error}</div>}
+            <div style={{ display: "flex", gap: 6, marginTop: 10 }}>
+              <button type="button" className="btn btn-primary" disabled={saving} onClick={() => void save()}>{draft.formId == null ? "양식 추가" : "저장"}</button>
+              <button type="button" className="btn" disabled={saving} onClick={() => (current ? open(current) : setDraft(null))}>{current ? "되돌리기" : "취소"}</button>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+};
+
+/** 게시판 관리: 새 게시판 추가 + 등록된 게시판 */
+const BoardsAdmin: React.FC = () => {
+  const { boards, addBoard } = useGroupware();
   const [bCompany, setBCompany] = useState<CompanyCode | "ALL">("KR");
   const [bCode, setBCode] = useState("");
   const [bName, setBName] = useState("");
@@ -75,59 +213,6 @@ export const AdminPage: React.FC = () => {
   const [bReceipt, setBReceipt] = useState(false);
   const [bShared, setBShared] = useState<CompanyCode[]>([]);
   const shareCandidates = (["KR", "VN", "CN", "ID"] as CompanyCode[]).filter((c) => c !== bCompany);
-
-  if (activeRole !== "SYSTEM_ADMIN") {
-    return (
-      <div className="security-banner">
-        <strong>[RBAC 권한 차단 — 403 Forbidden]</strong><br />
-        전자결재 양식 및 게시판 동적 추가는 <strong>SYSTEM_ADMIN</strong> 역할만 접근할 수 있습니다.
-      </div>
-    );
-  }
-
-  const hasApproval = (steps: TemplateStep[]) => steps.some((st) => st.type === "APPROVAL");
-
-  const submitForm = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!fCode.trim() || !fName.trim()) return;
-    const steps = fCompany === "ALL" ? fSteps.filter((st) => st.userId === undefined) : fSteps;
-    if (!hasApproval(steps)) { alert("기본 결재선에 결재 단계가 하나 이상 있어야 합니다."); return; }
-    try {
-      await addApprovalForm({
-        ...designToPayload(fDesign),
-        companyCode: fCompany, formCode: fCode.toUpperCase(), formName: fName,
-        category: categories.find((c) => c.categoryCode === fDesign.categoryCode)?.categoryName ?? "일반", workflowType: fType, slaHours: fType === "FAST_TRACK" ? 12 : 24,
-        minSecurityLevel: fSec, defaultSteps: steps,
-      });
-    } catch (err) { alert(`양식 추가가 거부되었습니다: ${err instanceof Error ? err.message : String(err)}`); return; }
-    setFCode(""); setFName(""); setFSteps(DEFAULT_STEPS); setFDesign(emptyDesign());
-    alert("새 전자결재 양식이 추가되었습니다. 전자결재 > 새 기안 작성에서 바로 사용할 수 있습니다.");
-  };
-
-  const saveSteps = async () => {
-    if (!editing) return;
-    if (!hasApproval(editing.steps)) { alert("결재 단계가 하나 이상 있어야 합니다."); return; }
-    try { await updateApprovalForm(editing.formId, { defaultSteps: editing.steps }); setEditing(null); }
-    catch (err) { alert(`저장이 거부되었습니다: ${err instanceof Error ? err.message : String(err)}`); }
-  };
-
-  const openDesigner = (formId: number) => {
-    const f = forms.find((x) => x.formId === formId);
-    if (f) setDesigning({ formId, design: designFromForm(f, categories.find((c) => c.categoryName === f.category)?.categoryCode ?? ""), error: "" });
-  };
-  const saveDesign = async () => {
-    if (!designing) return;
-    try {
-      // 항목을 모두 지우고 저장하면 항목 없는 자유 양식으로 돌아가므로 빈 schema 를 보낸다
-      const payload = designToPayload(designing.design);
-      await updateApprovalForm(designing.formId, { ...payload, schema: payload.schema ?? { fields: [] } });
-      setDesigning(null);
-    } catch (err) { setDesigning({ ...designing, error: err instanceof Error ? err.message : String(err) }); }
-  };
-
-  const stepsText = (steps: TemplateStep[]) => steps.map((st) =>
-    `${st.type === "AGREEMENT" ? "합의" : "결재"} ${st.userId !== undefined ? memberLabel(org, st.userId) : ROLE_LABEL[st.role ?? ""] ?? st.role}`).join(" → ");
-  const editingForm = editing ? forms.find((x) => x.formId === editing.formId) : undefined;
 
   const submitBoard = (e: React.FormEvent) => {
     e.preventDefault();
@@ -146,114 +231,13 @@ export const AdminPage: React.FC = () => {
   return (
     <div className="grid-2">
       <div className="card">
-        <div className="card-header"><span className="card-title">전자결재 양식 · 워크플로우 동적 추가</span></div>
-        <form onSubmit={(e) => void submitForm(e)}>
-          <div className="form-grid">
-            <div className="field">
-              <label>적용 법인</label>
-              <select value={fCompany} onChange={(e) => setFCompany(e.target.value as CompanyCode | "ALL")}>
-                <option value="ALL">전사 공통 (ALL)</option>
-                <option value="KR">한국 본사 (KR)</option>
-                <option value="CN">중국 법인 (CN)</option>
-                <option value="VN">베트남 법인 (VN)</option>
-                <option value="ID">인도네시아 법인 (ID)</option>
-              </select>
-            </div>
-            <div className="field">
-              <label>워크플로우 규칙</label>
-              <select value={fType} onChange={(e) => setFType(e.target.value as "STANDARD" | "FAST_TRACK" | "CRITICAL")}>
-                <option value="STANDARD">STANDARD (24h SLA)</option>
-                <option value="FAST_TRACK">FAST_TRACK (12h SLA)</option>
-                <option value="CRITICAL">CRITICAL (48h SLA)</option>
-              </select>
-            </div>
-          </div>
-          <div className="form-grid">
-            <div className="field"><label>양식 코드</label><input required value={fCode} onChange={(e) => setFCode(e.target.value)} placeholder="예: BIZ_TRIP" /></div>
-            <div className="field"><label>양식 명칭</label><input required value={fName} onChange={(e) => setFName(e.target.value)} placeholder="예: 해외출장 신청서" /></div>
-          </div>
-          <div className="form-grid">
-            <div className="field">
-              <label htmlFor="add-cat">카테고리</label>
-              <select id="add-cat" value={fDesign.categoryCode} onChange={(e) => setFDesign({ ...fDesign, categoryCode: e.target.value })}>
-                <option value="">(기본)</option>
-                {categories.map((c) => <option key={c.categoryCode} value={c.categoryCode}>{c.categoryName}</option>)}
-              </select>
-            </div>
-            <div className="field">
-              <label>기본 보안 등급</label>
-              <select value={fSec} onChange={(e) => setFSec(e.target.value as SecurityLevel)}>
-                <option value="PUBLIC">PUBLIC</option>
-                <option value="INTERNAL">INTERNAL</option>
-                <option value="CONFIDENTIAL">CONFIDENTIAL</option>
-              </select>
-            </div>
-          </div>
-          <div className="field">
-            <label>기본 결재선 (기안자가 상신할 때 자유롭게 바꿀 수 있음{fCompany === "ALL" ? ", 전사 공통 양식은 역할만" : ""})</label>
-            <TemplateStepsEditor steps={fSteps} onChange={setFSteps} allowPerson={fCompany !== "ALL"} org={org} />
-          </div>
-          <details className="field">
-            <summary>입력 항목 설계 (비우면 본문 입력 양식)</summary>
-            <FormDesigner value={fDesign} onChange={setFDesign} categories={categories} />
-          </details>
-          <button type="submit" className="btn btn-primary">결재 양식 추가</button>
-        </form>
-        <div style={{ marginTop: 18 }}>
-          <strong style={{ fontSize: 12.5 }}>등록된 양식 ({forms.length})</strong>
-          <table className="table" style={{ marginTop: 6 }}>
-            <thead><tr><th>법인</th><th>코드</th><th>양식명</th><th>유형</th><th>기본 결재선</th></tr></thead>
-            <tbody>
-              {forms.map((f) => (
-                <tr key={f.formId}>
-                  <td><span className="badge badge-slate">{f.companyCode}</span></td>
-                  <td>{f.formCode}</td><td>{f.formName}</td><td>{f.workflowType}</td>
-                  <td style={{ fontSize: 12 }}>
-                    {stepsText(f.defaultSteps)}{" "}
-                    <button type="button" className="btn btn-sm" onClick={() => setEditing({ formId: f.formId, steps: f.defaultSteps })}>편집</button>{" "}
-                    <button type="button" className="btn btn-sm" onClick={() => openDesigner(f.formId)}>항목 편집</button>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-          {designing && (
-            <div className="card" style={{ marginTop: 10 }}>
-              <strong style={{ fontSize: 12.5 }}>{forms.find((x) => x.formId === designing.formId)?.formName} 입력 항목</strong>
-              <FormDesigner value={designing.design} onChange={(design) => setDesigning({ ...designing, design })} categories={categories} />
-              {designing.error && <div role="alert" className="designer-error">{designing.error}</div>}
-              <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => void saveDesign()}>저장</button>
-                <button type="button" className="btn btn-sm" onClick={() => setDesigning(null)}>취소</button>
-              </div>
-            </div>
-          )}
-          {editing && (
-            <div className="card" style={{ marginTop: 10 }}>
-              <strong style={{ fontSize: 12.5 }}>{editingForm?.formName} 기본 결재선</strong>
-              <TemplateStepsEditor steps={editing.steps} onChange={(steps) => setEditing({ ...editing, steps })}
-                allowPerson={editingForm?.companyCode !== "ALL"} org={org} />
-              <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => void saveSteps()}>저장</button>
-                <button type="button" className="btn btn-sm" onClick={() => setEditing(null)}>취소</button>
-              </div>
-            </div>
-          )}
-        </div>
-      </div>
-
-      <div className="card">
-        <div className="card-header"><span className="card-title">신규 게시판 동적 추가</span></div>
+        <div className="card-header"><span className="card-title">새 게시판 추가</span></div>
         <form onSubmit={submitBoard}>
           <div className="form-grid">
             <div className="field">
               <label>적용 법인 (격리 범위)</label>
               <select value={bCompany} onChange={(e) => setBCompany(e.target.value as CompanyCode | "ALL")}>
-                <option value="ALL">전사 공통 (ALL)</option>
-                <option value="KR">한국 본사 (KR)</option>
-                <option value="CN">중국 법인 (CN)</option>
-                <option value="VN">베트남 법인 (VN)</option>
-                <option value="ID">인도네시아 법인 (ID)</option>
+                {COMPANY_OPTIONS.map(([v, l]) => <option key={v} value={v}>{l}</option>)}
               </select>
             </div>
             <div className="field"><label>게시판 코드</label><input required value={bCode} onChange={(e) => setBCode(e.target.value)} placeholder="예: ID_SAFETY" /></div>
@@ -282,22 +266,36 @@ export const AdminPage: React.FC = () => {
           )}
           <button type="submit" className="btn btn-primary">게시판 추가</button>
         </form>
-        <div style={{ marginTop: 18 }}>
-          <strong style={{ fontSize: 12.5 }}>등록된 게시판 ({boards.length})</strong>
-          <table className="table" style={{ marginTop: 6 }}>
-            <thead><tr><th>법인</th><th>코드</th><th>게시판명</th><th>옵션</th></tr></thead>
-            <tbody>
-              {boards.map((b) => (
-                <tr key={b.boardId}>
-                  <td><span className="badge badge-slate">{b.companyCode}</span></td>
-                  <td>{b.boardCode}</td><td>{b.boardName}</td>
-                  <td>{b.trackReadReceipt ? "읽음확인" : "일반"}{b.sharedCompanies.length > 0 && ` · 공유: ${b.sharedCompanies.join(", ")}`}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
+      </div>
+      <div className="card">
+        <div className="card-header"><span className="card-title">등록된 게시판 ({boards.length})</span></div>
+        <table className="table">
+          <thead><tr><th>법인</th><th>코드</th><th>게시판명</th><th>옵션</th></tr></thead>
+          <tbody>
+            {boards.map((b) => (
+              <tr key={b.boardId}>
+                <td><span className="badge badge-slate">{b.companyCode}</span></td>
+                <td>{b.boardCode}</td><td>{b.boardName}</td>
+                <td>{b.trackReadReceipt ? "읽음확인" : "일반"}{b.sharedCompanies.length > 0 && ` · 공유: ${b.sharedCompanies.join(", ")}`}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
       </div>
     </div>
   );
+};
+
+/** [관리자 전용] 결재양식 관리 / 게시판 관리 (메뉴가 따로) */
+export const AdminPage: React.FC<{ section: "forms" | "boards" }> = ({ section }) => {
+  const { activeRole } = useGroupware();
+  if (activeRole !== "SYSTEM_ADMIN") {
+    return (
+      <div className="security-banner">
+        <strong>[RBAC 권한 차단 — 403 Forbidden]</strong><br />
+        결재양식·게시판 관리는 <strong>SYSTEM_ADMIN</strong> 역할만 접근할 수 있습니다.
+      </div>
+    );
+  }
+  return section === "forms" ? <FormsAdmin /> : <BoardsAdmin />;
 };

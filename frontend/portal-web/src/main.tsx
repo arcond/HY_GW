@@ -36,7 +36,8 @@ const PortalApp: React.FC = () => {
     approval: "전자결재",
     mail: "이메일 (Microsoft 365 / Mailpit)",
     board: "게시판",
-    admin: "관리자: 양식 · 게시판 관리",
+    "admin-forms": "관리자: 결재양식 관리",
+    "admin-boards": "관리자: 게시판 관리",
   };
 
   return (
@@ -66,8 +67,11 @@ const PortalApp: React.FC = () => {
           {activeRole === "SYSTEM_ADMIN" && (
             <>
               <div className="nav-section-label">시스템 관리 (BFF 제어)</div>
-              <button className={`nav-btn ${activeTab === "admin" ? "active" : ""}`} onClick={() => setActiveTab("admin")}>
-                <span>결재양식 · 게시판 관리</span>
+              <button className={`nav-btn ${activeTab === "admin-forms" ? "active" : ""}`} onClick={() => setActiveTab("admin-forms")}>
+                <span>결재양식 관리</span>
+              </button>
+              <button className={`nav-btn ${activeTab === "admin-boards" ? "active" : ""}`} onClick={() => setActiveTab("admin-boards")}>
+                <span>게시판 관리</span>
               </button>
             </>
           )}
@@ -95,7 +99,7 @@ const PortalApp: React.FC = () => {
               {/* 서버가 확인한 겸직 법인만 선택 가능 (서버에서도 다시 검증) */}
               <select value={activeCompany} onChange={(e) => {
                 setActiveCompany(e.target.value as CompanyCode);
-                if (activeTab === "admin") setActiveTab("dashboard");
+                if (activeTab.startsWith("admin")) setActiveTab("dashboard");
               }}>
                 {(allowedCompanies.length > 0 ? allowedCompanies : [activeCompany]).map((c) => (
                   <option key={c} value={c}>{COMPANY_LABELS[c] ?? c}</option>
@@ -121,7 +125,8 @@ const PortalApp: React.FC = () => {
           {activeTab === "approval" && <ApprovalPage />}
           {activeTab === "mail" && <MailPage />}
           {activeTab === "board" && <BoardPage />}
-          {activeTab === "admin" && <AdminPage />}
+          {activeTab === "admin-forms" && <AdminPage section="forms" />}
+          {activeTab === "admin-boards" && <AdminPage section="boards" />}
         </main>
       </div>
       {orgOpen && <OrgChartDialog onClose={() => setOrgOpen(false)} />}

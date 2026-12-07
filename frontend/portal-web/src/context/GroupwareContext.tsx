@@ -126,6 +126,9 @@ export interface ApprovalDocument {
 /** 결재 문서함 (서버 box 파라미터와 같은 값) */
 export type ApprovalBox = "TODO" | "UPCOMING" | "DRAFTED" | "DECIDED" | "REFERENCE" | "TEMP" | "DEPT_DONE" | "ALL";
 
+/** 결재 문서 댓글 (상신된 문서의 관여자만, 본인 것만 삭제) */
+export interface ApprovalComment { commentId: number; authorName: string; authorTitle: string; body: string; createdAtUtc: string; mine: boolean }
+
 export interface ApprovalCounts {
   todo: number;
   upcoming: number;
@@ -287,7 +290,11 @@ interface GroupwareContextValue {
   approvalCounts: ApprovalCounts;
   loadApprovalBox: (box: ApprovalBox) => Promise<ApprovalDocument[]>;
   markReferenceRead: (docId: number) => Promise<void>;
-  decideDocument: (docId: number, action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY", comment: string) => Promise<void>;
+  /** 처리되면 true, 서버가 거부하면 false (사유는 alert) */
+  decideDocument: (docId: number, action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY", comment: string) => Promise<boolean>;
+  loadApprovalComments: (docId: number) => Promise<ApprovalComment[]>;
+  addApprovalComment: (docId: number, body: string) => Promise<ApprovalComment[]>;
+  deleteApprovalComment: (commentId: number) => Promise<void>;
   downloadApprovalPdf: (docId: number, docNo: string) => Promise<void>;
 
   boards: BoardMaster[];
@@ -386,6 +393,11 @@ const mapPostDetail = (p: Record<string, unknown>): BoardPost => {
 };
 
 /** 서버 문서 행 → 화면 모델 */
+const mapComment = (c: Record<string, unknown>): ApprovalComment => ({
+  commentId: Number(c.comment_id), authorName: String(c.author_name ?? ""), authorTitle: String(c.author_title ?? ""),
+  body: String(c.body ?? ""), createdAtUtc: String(c.created_at_utc ?? ""), mine: c.mine === true,
+});
+
 const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
   let contentText = "";
   let fields: FormFieldValues = {};
@@ -762,16 +774,29 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   }, [api]);
 
   const decideDocument = async (docId: number, action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY", comment: string) => {
+    let ok = true;
     try {
       await api(`/approvals/documents/${docId}/decision`, {
         method: "POST",
         body: JSON.stringify({ decisionType: action, comment }),
       });
     } catch (e) {
-      // 결재 차례·전결 가능 여부는 서버가 판정한다 (403/400/409)
+      // 결재 차례·전결 가능 여부·반려 사유는 서버가 판정한다 (403/400/409)
       alert(`처리가 거부되었습니다: ${e instanceof Error ? e.message : String(e)}`);
+      ok = false;
     }
     await refreshAll();
+    return ok;
+  };
+
+  const loadApprovalComments = useCallback(async (docId: number) =>
+    (await api<Record<string, unknown>[]>(`/approvals/documents/${docId}/comments`)).map(mapComment), [api]);
+
+  const addApprovalComment = async (docId: number, body: string) =>
+    (await api<Record<string, unknown>[]>(`/approvals/documents/${docId}/comments`, { method: "POST", body: JSON.stringify({ body }) })).map(mapComment);
+
+  const deleteApprovalComment = async (commentId: number) => {
+    await api(`/approvals/comments/${commentId}`, { method: "DELETE" });
   };
 
   const downloadApprovalPdf = async (docId: number, docNo: string) => {
@@ -921,7 +946,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
       forms, addApprovalForm, updateApprovalForm, loadFormCategories, loadOrg, loadOrgChart, loadDefaultLine, loadMyLines, saveMyLine, deleteMyLine, documents, draftDocument, updateDraft, discardDraft,
       uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment, decideDocument, downloadApprovalPdf,
-      approvalCounts, loadApprovalBox, markReferenceRead,
+      approvalCounts, loadApprovalBox, markReferenceRead, loadApprovalComments, addApprovalComment, deleteApprovalComment,
       boards, addBoard, recentPosts, recentPostsTotal, boardPage, loadBoardPosts, loadPostDetail, addPost, updatePost, deletePost,
       downloadAttachment, addComment,
       mails, sendMail,

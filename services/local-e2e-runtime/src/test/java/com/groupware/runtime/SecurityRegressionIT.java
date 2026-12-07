@@ -271,7 +271,9 @@ class SecurityRegressionIT {
     }
 
     private JsonNode decide(long docId, String type, RequestPostProcessor who, int expected) throws Exception {
-        return json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", type)).with(internal(who)), expected);
+        // 반려·반대는 사유가 필요하다
+        Map<String, Object> body = "REJECT".equals(type) ? Map.of("decisionType", type, "comment", "사유") : Map.of("decisionType", type);
+        return json(postJson("/approvals/documents/" + docId + "/decision", body).with(internal(who)), expected);
     }
 
     @Test @Order(17)

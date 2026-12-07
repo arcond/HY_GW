@@ -289,5 +289,26 @@ body {
 .appr-side-line li.current { background: #eff6ff; }
 .appr-side-line small { color: var(--text-secondary); font-size: 11.5px; }
 .appr-side-line q { font-size: 12px; color: var(--text-primary); }
+.appr-reject-reason { color: #b91c1c; font-size: 12px; font-weight: 600; white-space: pre-wrap; }
+.appr-side-empty { color: var(--text-secondary); font-size: 12.5px; margin: 8px 0; }
+.field-error { color: #b91c1c; font-size: 12px; margin-top: 4px; }
+#decision-comment { width: 100%; resize: vertical; font: inherit; }
+.appr-comments { border-top: 1px solid #e2e8f0; margin-top: 16px; padding-top: 12px; }
+.appr-comments h4 { margin: 0 0 8px; font-size: 14px; }
+.appr-comments ul { list-style: none; margin: 0 0 10px; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.appr-comment { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 8px 10px; }
+.appr-comment-head { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.appr-comment-head small { color: var(--text-secondary); }
+.appr-comment-head .btn { margin-left: auto; }
+.appr-comment p { margin: 4px 0 0; font-size: 13px; white-space: pre-wrap; }
+.appr-comment-form { display: flex; gap: 8px; align-items: flex-end; }
+.appr-comment-form textarea { flex: 1; resize: vertical; font: inherit; padding: 6px 8px; }
+.admin-forms { display: grid; grid-template-columns: 260px 1fr; gap: 16px; align-items: start; }
+.admin-form-list { max-height: 75vh; overflow-y: auto; }
+.admin-form-cat { font-size: 12px; font-weight: 700; color: var(--text-secondary); margin: 10px 0 4px; }
+.admin-form-item { display: block; width: 100%; text-align: left; background: none; border: 0; padding: 6px 8px; border-radius: 6px; cursor: pointer; font: inherit; font-size: 13px; }
+.admin-form-item:hover { background: #f1f5f9; }
+.admin-form-item.active { background: #eff6ff; color: #1d4ed8; font-weight: 600; }
+.admin-notice-ok { background: #ecfdf5; color: #047857; border-radius: 6px; padding: 8px 10px; margin-bottom: 10px; font-size: 13px; }
 @media (max-width: 1100px) { .appr-doc-body { grid-template-columns: 1fr; } .appr-side { border-left: 0; padding-left: 0; } }
 
