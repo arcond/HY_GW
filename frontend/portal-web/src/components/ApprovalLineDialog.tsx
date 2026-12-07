@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useState } from "react";
-import { AgreementMode, LineEntry, LineEntryType, MyApprovalLine, OrgTree, useGroupware } from "../context/GroupwareContext";
+import { AgreementMode, LineEntry, LineEntryType, MyApprovalLine, OrgChart, OrgTree, useGroupware } from "../context/GroupwareContext";
 
 export interface ApprovalLineValue {
   line: LineEntry[];
@@ -28,7 +28,7 @@ export const ApprovalLineDialog: React.FC<{
   onApply: (v: ApprovalLineValue) => void;
   onClose: () => void;
 }> = ({ org, formId, value, onApply, onClose }) => {
-  const { userId: me, loadDefaultLine, loadMyLines, saveMyLine, deleteMyLine } = useGroupware();
+  const { userId: me, loadDefaultLine, loadMyLines, saveMyLine, deleteMyLine, loadOrgChart } = useGroupware();
   const [v, setV] = useState<ApprovalLineValue>(value);
   const [leftTab, setLeftTab] = useState<"org" | "mine">("org");
   const [rightTab, setRightTab] = useState<RightTab>("line");
@@ -39,15 +39,29 @@ export const ApprovalLineDialog: React.FC<{
   const reloadMine = () => loadMyLines().then(setMyLines).catch(() => setMyLines([]));
   useEffect(() => { void reloadMine(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // 왼쪽 트리는 사이드 메뉴 조직도와 같은 데이터. 못 불러오면 결재용 조직도(org)로 대신한다.
+  const [chart, setChart] = useState<OrgChart | null>(null);
+  useEffect(() => {
+    loadOrgChart().then((c) => {
+      setChart(c);
+      setExpanded(new Set(c.departments.filter((d) => !d.parentDeptId).map((d) => d.deptId)));
+    }).catch(() => setChart(null));
+  }, [loadOrgChart]);
+  const tree: OrgTree | null = useMemo(() => chart?.departments.length ? {
+    departments: chart.departments,
+    // ERP 사용자 ID = 사번. 사번이 없는 명부 사람(CSV-)은 ERP 계정이 없어 결재선에 넣을 수 없다.
+    members: chart.people.map((p) => ({ deptId: p.deptId, userId: p.empNo || p.id, fullName: p.name, positionTitle: p.title, isPrimary: true })),
+  } : org, [chart, org]);
+
   const children = useMemo(() => {
     const map = new Map<string | null, OrgTree["departments"]>();
-    const ids = new Set(org?.departments.map((d) => d.deptId));
-    for (const d of org?.departments ?? []) {
+    const ids = new Set(tree?.departments.map((d) => d.deptId));
+    for (const d of tree?.departments ?? []) {
       const parent = d.parentDeptId && ids.has(d.parentDeptId) ? d.parentDeptId : null;
       map.set(parent, [...(map.get(parent) ?? []), d]);
     }
     return map;
-  }, [org]);
+  }, [tree]);
 
   const used = new Set([...v.line.map((e) => e.userId), ...v.referenceIds, ...v.viewerIds]);
 
@@ -97,8 +111,8 @@ export const ApprovalLineDialog: React.FC<{
 
   const memberRow = (m: OrgTree["members"][number], depth = 0) => (
     <div key={`${m.deptId}-${m.userId}`} className="line-org-member" style={{ paddingLeft: 8 + depth * 14 }}>
-      <span>👤 {m.fullName} {m.positionTitle} <small>({m.userId})</small></span>
-      <button type="button" className="btn btn-sm" disabled={used.has(m.userId) || m.userId === me} onClick={() => add(m.userId)}>추가</button>
+      <span>👤 {m.fullName} {m.positionTitle} <small>({m.userId.startsWith("CSV-") ? "ERP 계정 없음" : m.userId})</small></span>
+      <button type="button" className="btn btn-sm" disabled={used.has(m.userId) || m.userId === me || m.userId.startsWith("CSV-")} onClick={() => add(m.userId)}>추가</button>
     </div>
   );
 
@@ -111,15 +125,15 @@ export const ApprovalLineDialog: React.FC<{
           onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } }} aria-expanded={open}>
           {open ? "▾" : "▸"} {d.deptName}
         </div>
+        {open && tree?.members.filter((m) => m.deptId === d.deptId).map((m) => memberRow(m, depth + 1))}
         {open && (children.get(d.deptId) ?? []).map((c) => renderDept(c, depth + 1))}
-        {open && org?.members.filter((m) => m.deptId === d.deptId).map((m) => memberRow(m, depth + 1))}
       </div>
     );
   };
 
   const q = query.trim().toLowerCase();
   const searchHits = q
-    ? (org?.members ?? []).filter((m) => [m.fullName, m.userId, m.positionTitle].some((s) => s.toLowerCase().includes(q)))
+    ? (tree?.members ?? []).filter((m) => [m.fullName, m.userId, m.positionTitle].some((s) => s.toLowerCase().includes(q)))
       .filter((m, i, arr) => arr.findIndex((x) => x.userId === m.userId) === i)
     : [];
 
@@ -156,7 +170,7 @@ export const ApprovalLineDialog: React.FC<{
               <>
                 <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="이름·ID·직위 검색" aria-label="사람 검색" />
                 <div className="line-org">
-                  {!org && <span style={{ color: "#64748b", fontSize: 12 }}>조직도를 불러오는 중입니다.</span>}
+                  {!tree && <span style={{ color: "#64748b", fontSize: 12 }}>조직도를 불러오는 중입니다.</span>}
                   {q ? searchHits.map((m) => memberRow(m)) : (children.get(null) ?? []).map((d) => renderDept(d, 0))}
                 </div>
               </>
