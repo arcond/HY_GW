@@ -32,6 +32,11 @@ const DOC_STATUS: Record<ApprovalDocument["status"], [string, string]> = {
 };
 type SortCol = "created" | "done" | "form" | "title" | "drafter" | "docNo";
 
+/** 결재란 도장 글자 (대기는 빈 칸) */
+const STAMP: Partial<Record<ApprovalStep["decisionStatus"], string>> = {
+  APPROVED: "승인", ARBITRARY_APPROVED: "전결", DELEGATED: "대결", REJECTED: "반려", AGREED: "합의", DISAGREED: "반대",
+};
+
 const STEP_TYPE_LABEL: Record<string, string> = { APPROVAL: "결재", AGREEMENT: "합의", REFERENCE: "참조", VIEWER: "열람" };
 
 const STATUS_LABEL: Record<string, string> = {
@@ -64,6 +69,7 @@ export const ApprovalPage: React.FC = () => {
   const [sort, setSort] = useState<{ col: SortCol; desc: boolean }>({ col: "created", desc: true });
   const [pageSize, setPageSize] = useState(20);
   const [page, setPage] = useState(0);
+  const [sideTab, setSideTab] = useState<"line" | "info">("line");
   const [decisionComment, setDecisionComment] = useState("");
 
   // 기안 작성 폼 상태 (결재선은 양식 기본값에서 시작해 기안자가 결재 정보 창에서 바꾼다)
@@ -310,8 +316,7 @@ export const ApprovalPage: React.FC = () => {
   const navLabel = NAV.flatMap((g) => g.items).find(isActive)?.label ?? "";
 
   const myRefStep = (d: ApprovalDocument) => d.steps.find((s) => s.approverId === userId && isRefStep(s));
-  const doneAt = (d: ApprovalDocument) => d.status === "APPROVED" || d.status === "REJECTED"
-    ? d.steps.filter((s) => !isRefStep(s)).map((s) => s.decidedAtUtc ?? "").sort().pop() ?? "" : "";
+  const doneAt = (d: ApprovalDocument) => d.completedAtUtc ?? "";
   const day = (utc: string) => (utc ? formatUtcToLocal(utc).slice(0, 12).replace(/\. /g, "-") : "");
   const sortKey: Record<SortCol, (d: ApprovalDocument) => string> = {
     created: (d) => d.createdAtUtc, done: doneAt, form: (d) => d.formName, title: (d) => d.title,
@@ -425,82 +430,94 @@ export const ApprovalPage: React.FC = () => {
         </div>
       ) : (
             <div className="card">
-              <button type="button" className="btn btn-sm" style={{ marginBottom: 12 }} onClick={() => setSelectedDocId(null)}>← 목록</button>
+              <div className="appr-doc-bar">
+                <div>
+                  <span className="appr-doc-title">{selectedDoc.masked ? "[대외비 문서]" : selectedDoc.title}</span>
+                  <small className="appr-doc-form">in {selectedDoc.formName}</small>
+                  {selectedDoc.urgent && <span className="badge badge-red" style={{ marginLeft: 8 }}>긴급</span>}
+                  {selectedDoc.securityLevel === "CONFIDENTIAL" && <span className="badge badge-red" style={{ marginLeft: 6 }}>대외비</span>}
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  {isTempBox && selectedDoc.status === "DRAFT" && !selectedDoc.masked ? (
+                    <>
+                      <button type="button" className="btn btn-sm btn-primary" onClick={() => continueDraft(selectedDoc)}>이어서 작성</button>
+                      <button type="button" className="btn btn-sm btn-danger" onClick={() => void removeDraft(selectedDoc)}>삭제</button>
+                    </>
+                  ) : !selectedDoc.masked && (
+                    <button type="button" className="btn btn-sm" onClick={handlePdfExport}>PDF 출력</button>
+                  )}
+                  <button type="button" className="btn btn-sm" onClick={() => setSelectedDocId(null)}>☰ 목록</button>
+                </div>
+              </div>
               {selectedDoc.masked ? (
                 <div className="security-banner">
                   <strong>[ABAC 접근 차단 — 대외비 문서]</strong><br />
                   대외비(CONFIDENTIAL) 문서({selectedDoc.docNo ?? "임시 저장"})는 정규직 + 사내망/VPN 접속에서만 제목·내용을 볼 수 있습니다. 서버가 내용을 가렸습니다.
                 </div>
               ) : (
-                <div>
-                  <div className="card-header">
-                    <div>
-                      <span className="badge badge-blue">{selectedDoc.docNo ?? "임시 저장"}</span>{" "}
-                      {selectedDoc.urgent && <span className="badge badge-red">긴급</span>}{" "}
-                      <span className={`badge ${selectedDoc.securityLevel === "CONFIDENTIAL" ? "badge-red" : "badge-slate"}`}>{selectedDoc.securityLevel}</span>
-                      <h3 style={{ marginTop: 6 }}>{selectedDoc.title}</h3>
-                    </div>
-                    {isTempBox && selectedDoc.status === "DRAFT" ? (
-                      <div style={{ display: "flex", gap: 6 }}>
-                        <button className="btn btn-sm btn-primary" onClick={() => continueDraft(selectedDoc)}>이어서 작성</button>
-                        <button className="btn btn-sm btn-danger" onClick={() => void removeDraft(selectedDoc)}>삭제</button>
+                <div className="appr-doc-body">
+                  <div>
+                  <div className="appr-paper">
+                    <h2 className="appr-paper-title">{selectedDoc.formName}</h2>
+                    <div className="appr-paper-head">
+                      <table className="appr-info">
+                        <tbody>
+                          <tr><th>기안자</th><td>{selectedDoc.drafterName}</td></tr>
+                          <tr><th>소속</th><td>{selectedDoc.deptName}</td></tr>
+                          <tr><th>기안일</th><td>{day(selectedDoc.createdAtUtc)}</td></tr>
+                          <tr><th>문서번호</th><td>{selectedDoc.docNo ?? "-"}</td></tr>
+                        </tbody>
+                      </table>
+                      <div className="appr-stamp-tables">
+                        {([["결재", orderedSteps.filter((x) => x.stepType !== "AGREEMENT")], ["합의", orderedSteps.filter((x) => x.stepType === "AGREEMENT")]] as const)
+                          .filter(([, list]) => list.length > 0)
+                          .map(([label, list]) => (
+                            <table key={label} className="appr-stamps">
+                              <tbody>
+                                <tr>
+                                  <th rowSpan={4} className="appr-stamps-label">{label.split("").map((ch) => <div key={ch}>{ch}</div>)}</th>
+                                  {label === "결재" && <td className="appr-stamp-head">{selectedDoc.drafterTitle || "기안"}</td>}
+                                  {list.map((x) => <td key={`h-${x.stepOrder}-${x.approverId}`} className="appr-stamp-head">{x.approverTitle || STEP_TYPE_LABEL[x.stepType]}</td>)}
+                                </tr>
+                                <tr>
+                                  {label === "결재" && <td className="appr-stamp-cell">{selectedDoc.status !== "DRAFT" && <span className="appr-stamp">상신</span>}</td>}
+                                  {list.map((x) => (
+                                    <td key={`s-${x.stepOrder}-${x.approverId}`} className={`appr-stamp-cell ${selectedDoc.status === "IN_PROGRESS" && selectedDoc.currentStepOrder === x.stepOrder ? "current" : ""}`}>
+                                      {STAMP[x.decisionStatus] && <span className={`appr-stamp ${x.decisionStatus === "REJECTED" || x.decisionStatus === "DISAGREED" ? "no" : ""}`}>{STAMP[x.decisionStatus]}</span>}
+                                    </td>
+                                  ))}
+                                </tr>
+                                <tr>
+                                  {label === "결재" && <td className="appr-stamp-name">{selectedDoc.drafterName}</td>}
+                                  {list.map((x) => <td key={`n-${x.stepOrder}-${x.approverId}`} className="appr-stamp-name">{x.approverName}</td>)}
+                                </tr>
+                                <tr>
+                                  {label === "결재" && <td className="appr-stamp-date">{day(selectedDoc.createdAtUtc).replace(/-/g, "/")}</td>}
+                                  {list.map((x) => <td key={`d-${x.stepOrder}-${x.approverId}`} className="appr-stamp-date">{x.decidedAtUtc ? day(x.decidedAtUtc).replace(/-/g, "/") : ""}</td>)}
+                                </tr>
+                              </tbody>
+                            </table>
+                          ))}
                       </div>
-                    ) : (
-                      <button className="btn btn-sm" onClick={handlePdfExport}>PDF 출력</button>
-                    )}
-                  </div>
-
-                  <div style={{ fontSize: 12.5, color: "#475569", marginBottom: 12 }}>
-                    기안자: <strong>{selectedDoc.drafterName}</strong> ({selectedDoc.deptName}) · 기안시각({activeCompany}): {formatUtcToLocal(selectedDoc.createdAtUtc)}
-                  </div>
-
-                  {/* 결재선: 결재 → 합의 순서. 현재 차례 단계를 강조 */}
-                  <div className="step-chain">
-                    {orderedSteps.map((s) => (
-                      <div key={`${s.stepType}-${s.stepOrder}`} className={`step-box ${selectedDoc.status === "IN_PROGRESS" && selectedDoc.currentStepOrder === s.stepOrder ? "current" : ""}`}>
-                        <div style={{ fontSize: 11, color: "#64748b" }}>{s.stepOrder}단계 · {STEP_TYPE_LABEL[s.stepType] ?? s.stepType}</div>
-                        <div style={{ fontWeight: 700, margin: "2px 0" }}>{s.approverName}</div>
-                        <span className={`badge ${statusBadge(s.decisionStatus)}`}>{STATUS_LABEL[s.decisionStatus] ?? s.decisionStatus}</span>
-                        {s.actedBy && <div style={{ fontSize: 11, color: "#64748b" }}>대결: {s.actedBy}</div>}
-                        {s.decidedAtUtc && <div style={{ fontSize: 11, color: "#64748b", marginTop: 4 }}>{formatUtcToLocal(s.decidedAtUtc)}</div>}
-                        {s.comment && <div style={{ fontSize: 11.5, marginTop: 4 }}>“{s.comment}”</div>}
-                      </div>
-                    ))}
-                  </div>
-                  {referenceSteps.length > 0 && (
-                    <div style={{ fontSize: 12.5, color: "#475569", marginTop: 8 }}>
-                      참조/열람:{" "}
-                      {referenceSteps.map((s) => (
-                        <span key={`${s.stepType}-${s.approverId}`} className={`badge ${statusBadge(s.decisionStatus)}`} style={{ marginRight: 4 }}>
-                          {s.stepType === "VIEWER" ? "열람 " : ""}{s.approverName} · {STATUS_LABEL[s.decisionStatus] ?? s.decisionStatus}
-                        </span>
-                      ))}
                     </div>
-                  )}
 
-                  {(() => {
-                    const defs = selectedDoc.fieldDefs ?? forms.find((f) => f.formId === selectedDoc.formId)?.fields ?? [];
-                    return defs.length > 0 && <div style={{ margin: "12px 0" }}><FormFieldsView defs={defs} values={selectedDoc.fields} /></div>;
-                  })()}
-                  {selectedDoc.content && (
-                    <div style={{ background: "#f8fafc", padding: 14, borderRadius: 8, margin: "12px 0", whiteSpace: "pre-wrap" }}>
-                      {selectedDoc.content}
-                    </div>
-                  )}
-                  {selectedDoc.opinion && (
-                    <div style={{ fontSize: 12.5, color: "#475569", marginBottom: 12 }}><b>기안의견:</b> {selectedDoc.opinion}</div>
-                  )}
-                  {selectedDoc.attachments.length > 0 && (
-                    <div style={{ marginBottom: 12, display: "flex", flexWrap: "wrap", gap: 6 }}>
+                    <table className="appr-subject"><tbody><tr><th>제목</th><td>{selectedDoc.title}</td></tr></tbody></table>
+                    {(() => {
+                      const defs = selectedDoc.fieldDefs ?? forms.find((f) => f.formId === selectedDoc.formId)?.fields ?? [];
+                      return defs.length > 0 && <div className="appr-paper-fields"><FormFieldsView defs={defs} values={selectedDoc.fields} /></div>;
+                    })()}
+                    {selectedDoc.content && <div className="appr-paper-content">{selectedDoc.content}</div>}
+
+                    <div className="appr-paper-files">
+                      📎 첨부파일 {selectedDoc.attachments.length}개 ({formatSize(selectedDoc.attachments.reduce((n, f) => n + f.fileSizeBytes, 0))})
                       {/* 다운로드 허용 여부는 서버가 판정한다 (문서 참여자 + 사외망·대외비 조건은 403으로 돌아옴) */}
-                      {selectedDoc.attachments.map((a) => (
-                        <button key={a.fileId} className="btn btn-sm" onClick={() => void downloadApprovalAttachment(a.fileId, a.originalName)}>
-                          📎 {a.originalName} ({formatSize(a.fileSizeBytes)})
+                      {selectedDoc.attachments.map((f) => (
+                        <button key={f.fileId} type="button" className="btn btn-sm" onClick={() => void downloadApprovalAttachment(f.fileId, f.originalName)}>
+                          {f.originalName} ({formatSize(f.fileSizeBytes)})
                         </button>
                       ))}
                     </div>
-                  )}
-
+                  </div>
                   {/* 결재 차례·대결·전결 가능 여부는 서버가 판정한다 (권한 없으면 403). 여기서는 버튼 구성만 단계 유형에 맞춘다 */}
                   {selectedDoc.status === "IN_PROGRESS" && box === "TODO" && currentStep && (
                     <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: 14, marginTop: 14 }}>
@@ -530,6 +547,46 @@ export const ApprovalPage: React.FC = () => {
                       </div>
                     </div>
                   )}
+                  </div>
+
+                  <aside className="appr-side" aria-label="결재선과 문서 정보">
+                    <div className="tabs">
+                      <button type="button" className={`tab-btn ${sideTab === "line" ? "active" : ""}`} onClick={() => setSideTab("line")}>결재선</button>
+                      <button type="button" className={`tab-btn ${sideTab === "info" ? "active" : ""}`} onClick={() => setSideTab("info")}>문서정보</button>
+                    </div>
+                    {sideTab === "line" ? (
+                      <ol className="appr-side-line">
+                        <li>
+                          <strong>{selectedDoc.drafterName} {selectedDoc.drafterTitle}</strong>
+                          <small>{selectedDoc.deptName}</small>
+                          <small>기안 {selectedDoc.status === "DRAFT" ? "작성 중" : "상신"} | {formatUtcToLocal(selectedDoc.createdAtUtc)}</small>
+                          {selectedDoc.opinion && <q>{selectedDoc.opinion}</q>}
+                        </li>
+                        {[...orderedSteps, ...referenceSteps].map((x) => (
+                          <li key={`${x.stepType}-${x.stepOrder}-${x.approverId}`} className={selectedDoc.status === "IN_PROGRESS" && !isRefStep(x) && selectedDoc.currentStepOrder === x.stepOrder ? "current" : undefined}>
+                            <strong>{x.approverName} {x.approverTitle}</strong>
+                            {x.approverDept && <small>{x.approverDept}</small>}
+                            <small>
+                              {STEP_TYPE_LABEL[x.stepType]} <span className={`badge ${statusBadge(x.decisionStatus)}`}>{STATUS_LABEL[x.decisionStatus] ?? x.decisionStatus}</span>
+                              {x.decidedAtUtc && ` | ${formatUtcToLocal(x.decidedAtUtc)}`}
+                            </small>
+                            {x.actedBy && <small>대결: {x.actedBy}</small>}
+                            {x.comment && <q>{x.comment}</q>}
+                          </li>
+                        ))}
+                      </ol>
+                    ) : (
+                      <dl className="submit-dialog">
+                        <dt>문서번호</dt><dd>{selectedDoc.docNo ?? "-"}</dd>
+                        <dt>결재양식</dt><dd>{selectedDoc.formName}</dd>
+                        <dt>보안등급</dt><dd>{selectedDoc.securityLevel}</dd>
+                        <dt>긴급</dt><dd>{selectedDoc.urgent ? "예" : "아니오"}</dd>
+                        <dt>상태</dt><dd>{DOC_STATUS[selectedDoc.status][0]}</dd>
+                        <dt>기안일</dt><dd>{formatUtcToLocal(selectedDoc.createdAtUtc)}</dd>
+                        <dt>완료일</dt><dd>{selectedDoc.completedAtUtc ? formatUtcToLocal(selectedDoc.completedAtUtc) : "-"}</dd>
+                      </dl>
+                    )}
+                  </aside>
                 </div>
               )}
             </div>
