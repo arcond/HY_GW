@@ -25,34 +25,74 @@ export interface ApprovalFormTemplate {
   notes: string[];
   /** 결재 뒤 합의(예: 부서장 결재 → 총무팀 합의)를 허용하는 양식 */
   allowTrailingAgreement?: boolean;
+  /** S02: 1 = 평면 항목, 2 = layout·permissions 포함 */
+  schemaVersion?: number;
+  layout?: FormLayout;
+  /** 단계별 항목 권한 (서버가 다시 강제한다. 화면은 잠금·숨김 표시용) */
+  permissions?: FormPermission[];
+  /** 새 문서에 쓰이는 게시 버전 */
+  currentVersionId?: number | null;
 }
 
 /** 구조화 양식 항목 정의 (서버 schema_json.fields 와 같은 모양, 서버가 같은 규칙으로 다시 검증한다) */
 export interface FormFieldDef {
   key: string;
   label: string;
-  type: "text" | "textarea" | "select" | "dateRange" | "richtext" | "grid" | "cascade";
+  /** number·date·user·dept·file·app_lookup·label 은 S02(schemaVersion 2) 추가 형식 */
+  type: "text" | "textarea" | "select" | "dateRange" | "richtext" | "grid" | "cascade"
+    | "number" | "date" | "user" | "dept" | "file" | "app_lookup" | "label";
   required?: boolean;
   /** 연속된 inline 항목은 가로 표 한 줄로 */
   inline?: boolean;
-  rows?: string[];
-  columns?: string[];
+  placeholder?: string;
+  /** 입력 도움말. label 형식은 이 글을 그대로 보여 준다 */
+  help?: string;
+  /** grid 행: v1 은 행 이름 목록, v2 는 행 수 */
+  rows?: string[] | number;
+  /** grid 열: v1 은 열 이름, v2 는 열 객체 */
+  columns?: (string | GridColumn)[];
   levels?: string[];
   tree?: CascadeNode[];
   options?: string[];
   countDays?: boolean;
   halfDayField?: string;
   halfDayOptions?: string[];
+  min?: number;
+  max?: number;
+  lookup?: { source: string; multiple?: boolean; filter?: Record<string, string | number | boolean>; copyFields?: Record<string, string> };
+  file?: { maxFiles?: number };
 }
+export interface GridColumn { key: string; label: string; type?: "text" | "number" | "date" | "select"; options?: string[] }
 export interface CascadeNode { label: string; children?: CascadeNode[] }
-/** 값: 글/선택은 문자열, 기간은 {from,to,days}, 연결 목록은 고른 라벨 배열, 표는 {행번호:{열번호:글}} */
-export type FormFieldValues = Record<string, string | string[] | { from?: string; to?: string; days?: number } | Record<string, Record<string, string>>>;
+/** 조회 항목(user·dept·app_lookup) 값: 서버가 id 로 다시 조회해 display 를 채운다 */
+export interface FieldRef { id: string; display?: string; source?: string }
+/**
+ * 값: 글/선택은 문자열, 기간은 {from,to,days}, 연결 목록은 고른 라벨 배열, 표는 {행번호:{열번호:글}},
+ * 숫자는 number, 조회 항목은 FieldRef(여럿이면 배열), 파일은 이 문서 첨부 번호 배열
+ */
+export type FormFieldValues = Record<string, string | number | string[] | number[] | FieldRef | FieldRef[]
+  | { from?: string; to?: string; days?: number } | Record<string, Record<string, string>>>;
+/** 종이 양식 배치 (schemaVersion 2). 없으면 항목 순서대로 한 줄씩 */
+export interface FormLayout {
+  paper?: "A4" | "A4_LANDSCAPE";
+  header?: { title?: string; showApprovalBox?: boolean; showDocNo?: boolean };
+  sections?: { title?: string; columns?: number; rows: { field: string; span?: number }[][] }[];
+}
+export interface FormPermission { stage: string; role?: string; fields: string[]; access: "editable" | "readonly" | "hidden" }
 export interface FormCategory { categoryCode: string; categoryName: string; sortOrder: number }
 /** 관리자가 보내는 양식 설계: schema 는 서버 schema_json 모양, categoryCode 는 분류 코드 */
-export interface FormDesignPayload { schema?: { retentionYears?: number; notes?: string[]; fields: FormFieldDef[] }; categoryCode?: string }
+export interface FormDesignPayload {
+  schema?: { schemaVersion?: number; retentionYears?: number; notes?: string[]; fields: FormFieldDef[]; layout?: FormLayout; permissions?: FormPermission[] };
+  categoryCode?: string;
+}
+/** 양식 버전 (관리자). DRAFT → PUBLISHED → RETIRED, isCurrent 가 새 문서에 쓰이는 버전 */
+export interface FormVersion {
+  versionId: number; versionNo: number; status: "DRAFT" | "PUBLISHED" | "RETIRED";
+  createdBy: string; createdAtUtc: string; publishedAtUtc: string | null; isCurrent: boolean; schemaJson: string;
+}
 
 /** 서버가 정하는 양식 정보 (관리자 양식 추가 요청에는 없다) */
-type FormSchemaKeys = "categorySort" | "retentionYears" | "fields" | "notes";
+type FormSchemaKeys = "categorySort" | "retentionYears" | "fields" | "notes" | "schemaVersion" | "layout" | "permissions" | "currentVersionId";
 
 /** 후결(POST_APPROVAL)은 결재선 맨 끝, 최종 승인 뒤 확인만 한다 */
 export type LineEntryType = "APPROVAL" | "AGREEMENT" | "POST_APPROVAL";
@@ -120,6 +160,10 @@ export interface ApprovalDocument {
   fields: FormFieldValues;
   /** 기안 때 서버가 저장한 항목 정의 (양식을 나중에 고쳐도 옛 문서가 깨지지 않게). 없으면 양식의 현재 항목 */
   fieldDefs?: FormFieldDef[];
+  /** 기안 때 저장한 배치 (v2 문서만) */
+  formLayout?: FormLayout;
+  /** 지금 내 결재 단계에서 고칠 수 있는 항목 키 (서버 판정, 없으면 빈 배열) */
+  editableFields: string[];
   /** 상신 때 남긴 기안의견 */
   opinion: string;
   securityLevel: SecurityLevel;
@@ -359,7 +403,16 @@ interface GroupwareContextValue {
   loadApprovalBox: (box: ApprovalBox) => Promise<ApprovalDocument[]>;
   markReferenceRead: (docId: number) => Promise<void>;
   /** 처리되면 true, 서버가 거부하면 false (사유는 alert) */
-  decideDocument: (docId: number, action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY", comment: string) => Promise<boolean>;
+  /** fields: 이 단계에서 고칠 수 있는 항목 값 (서버가 단계 권한을 다시 확인, 아니면 403) */
+  decideDocument: (docId: number, action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY", comment: string, fields?: FormFieldValues) => Promise<boolean>;
+  /** 조회 항목 검색 (user=erp_user, dept=erp_department, app_lookup=양식의 source). 최대 20건 */
+  searchLookup: (source: string, q: string, filter?: Record<string, string | number | boolean>) => Promise<FieldRef[]>;
+  /** 관리자 양식 버전: 목록·초안 생성(schema 없으면 현재 버전 복제)·초안 수정·게시·폐기 */
+  loadFormVersions: (formId: number) => Promise<FormVersion[]>;
+  createFormVersion: (formId: number, schema?: FormDesignPayload["schema"]) => Promise<void>;
+  updateFormVersion: (formId: number, versionId: number, schema: FormDesignPayload["schema"]) => Promise<void>;
+  publishFormVersion: (formId: number, versionId: number) => Promise<void>;
+  retireFormVersion: (formId: number, versionId: number) => Promise<void>;
   loadApprovalComments: (docId: number) => Promise<ApprovalComment[]>;
   addApprovalComment: (docId: number, body: string) => Promise<ApprovalComment[]>;
   deleteApprovalComment: (commentId: number) => Promise<void>;
@@ -488,6 +541,7 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
   let contentText = "";
   let fields: FormFieldValues = {};
   let fieldDefs: FormFieldDef[] | undefined;
+  let formLayout: FormLayout | undefined;
   let opinion = "";
   let draftLine: ApprovalDocument["draftLine"];
   try {
@@ -495,6 +549,7 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     contentText = parsed.content || "";
     fields = parsed.fields && typeof parsed.fields === "object" ? parsed.fields : {};
     if (Array.isArray(parsed.fieldDefs)) fieldDefs = parsed.fieldDefs.filter((f: unknown) => f && typeof f === "object");
+    if (parsed.formLayout && typeof parsed.formLayout === "object") formLayout = parsed.formLayout;
     opinion = typeof parsed.opinion === "string" ? parsed.opinion : "";
     const l = parsed.draftLine;
     if (l) {
@@ -524,6 +579,8 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     content: contentText,
     fields,
     fieldDefs,
+    formLayout,
+    editableFields: Array.isArray(d.editable_fields) ? d.editable_fields.map(String) : [],
     opinion,
     securityLevel: String(d.security_level) as SecurityLevel,
     status: String(d.status) as ApprovalDocument["status"],
@@ -571,13 +628,16 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
 };
 
 /** schema_json → 보존연한·구조화 항목·안내문 (옛 자유 양식의 문자열 fields 는 무시) */
-const parseSchema = (raw: unknown): Pick<ApprovalFormTemplate, "retentionYears" | "fields" | "notes"> => {
+const parseSchema = (raw: unknown): Pick<ApprovalFormTemplate, "retentionYears" | "fields" | "notes" | "schemaVersion" | "layout" | "permissions"> => {
   try {
     const s = JSON.parse(String(raw || "{}"));
     return {
       retentionYears: typeof s.retentionYears === "number" ? s.retentionYears : null,
       fields: Array.isArray(s.fields) ? s.fields.filter((f: unknown) => f && typeof f === "object") as FormFieldDef[] : [],
       notes: Array.isArray(s.notes) ? s.notes.map(String) : [],
+      schemaVersion: typeof s.schemaVersion === "number" ? s.schemaVersion : 1,
+      layout: s.layout && typeof s.layout === "object" ? s.layout : undefined,
+      permissions: Array.isArray(s.permissions) ? s.permissions : undefined,
     };
   } catch {
     return { retentionYears: null, fields: [], notes: [] };
@@ -694,6 +754,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         defaultSteps: parseSteps(r.default_steps_json),
         categorySort: Number(r.category_sort ?? 99),
         allowTrailingAgreement: r.allow_trailing_agreement === true,
+        currentVersionId: r.current_version_id == null ? null : Number(r.current_version_id),
         ...parseSchema(r.schema_json),
       })));
 
@@ -883,12 +944,12 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     setApprovalCounts(await api<ApprovalCounts>("/approvals/inbox/counts"));
   }, [api]);
 
-  const decideDocument = async (docId: number, action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY", comment: string) => {
+  const decideDocument = async (docId: number, action: "APPROVE" | "REJECT" | "DELEGATE" | "ARBITRARY", comment: string, fields?: FormFieldValues) => {
     let ok = true;
     try {
       await api(`/approvals/documents/${docId}/decision`, {
         method: "POST",
-        body: JSON.stringify({ decisionType: action, comment }),
+        body: JSON.stringify({ decisionType: action, comment, ...(fields ? { fields } : {}) }),
       });
     } catch (e) {
       // 결재 차례·전결 가능 여부·반려 사유는 서버가 판정한다 (403/400/409)
@@ -973,6 +1034,36 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
 
   const revokeAgency = async (agencyId: number) => {
     await api(`/approvals/agencies/${agencyId}`, { method: "DELETE" });
+  };
+
+  const searchLookup = useCallback(async (source: string, q: string, filter?: Record<string, string | number | boolean>): Promise<FieldRef[]> => {
+    const params = new URLSearchParams({ source, q });
+    // 서버 상수 조건 이름만 (approval_document 의 status). 임의 조건은 서버가 무시·거부한다
+    if (filter?.status != null) params.set("status", String(filter.status));
+    return (await api<Record<string, unknown>[]>(`/approvals/lookup?${params}`))
+      .map((r) => ({ id: String(r.id), display: String(r.display ?? r.id) }));
+  }, [api]);
+
+  const loadFormVersions = useCallback(async (formId: number): Promise<FormVersion[]> =>
+    (await api<Record<string, unknown>[]>(`/admin/approval-forms/${formId}/versions`)).map((v) => ({
+      versionId: Number(v.version_id), versionNo: Number(v.version_no),
+      status: String(v.status) as FormVersion["status"], createdBy: String(v.created_by ?? ""),
+      createdAtUtc: String(v.created_at_utc ?? ""), publishedAtUtc: v.published_at_utc ? String(v.published_at_utc) : null,
+      isCurrent: v.is_current === true, schemaJson: String(v.schema_json ?? "{}"),
+    })), [api]);
+  const createFormVersion = async (formId: number, schema?: FormDesignPayload["schema"]) => {
+    await api(`/admin/approval-forms/${formId}/versions`, { method: "POST", body: JSON.stringify(schema ? { schema } : {}) });
+  };
+  const updateFormVersion = async (formId: number, versionId: number, schema: FormDesignPayload["schema"]) => {
+    await api(`/admin/approval-forms/${formId}/versions/${versionId}`, { method: "PUT", body: JSON.stringify({ schema }) });
+  };
+  // 게시하면 새 문서부터 이 버전을 쓰므로 양식 목록(schema_json)을 다시 읽는다
+  const publishFormVersion = async (formId: number, versionId: number) => {
+    await api(`/admin/approval-forms/${formId}/versions/${versionId}/publish`, { method: "POST", body: "{}" });
+    await refreshAll();
+  };
+  const retireFormVersion = async (formId: number, versionId: number) => {
+    await api(`/admin/approval-forms/${formId}/versions/${versionId}/retire`, { method: "POST", body: "{}" });
   };
 
   const loadRoleDepts = useCallback(async (): Promise<RoleDeptMapping[]> =>
@@ -1118,7 +1209,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment, decideDocument, downloadApprovalPdf,
       approvalCounts, loadApprovalBox, markReferenceRead, loadApprovalComments, addApprovalComment, deleteApprovalComment,
       loadApprovalHistory, withdrawDocument, redraftDocument, assignReceipt, completeReceipt, loadAgencies, createAgency, revokeAgency,
-      loadRoleDepts, saveRoleDept,
+      loadRoleDepts, saveRoleDept, searchLookup, loadFormVersions, createFormVersion, updateFormVersion, publishFormVersion, retireFormVersion,
       boards, addBoard, recentPosts, recentPostsTotal, boardPage, loadBoardPosts, loadPostDetail, addPost, updatePost, deletePost,
       downloadAttachment, addComment,
       mails, sendMail,

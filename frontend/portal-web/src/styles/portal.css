@@ -223,6 +223,26 @@ body {
 .form-inline-table th, .form-grid-table th { background: #f1f5f9; text-align: left; font-weight: 600; width: auto; }
 .form-inline-table select, .form-grid-table input { width: 100%; }
 .form-cascade { display: flex; gap: 6px; flex-wrap: wrap; }
+.form-grid-table select { width: 100%; }
+/* S02 양식 렌더러: 도움말·조회 선택·첨부 선택·구역/열 배치 */
+.form-help { display: block; color: #64748b; font-size: 12px; margin-top: 4px; white-space: pre-wrap; }
+.form-lookup { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.form-lookup-search { display: inline-flex; gap: 4px; }
+.form-lookup-remove { border: 0; background: none; cursor: pointer; margin-left: 4px; font: inherit; }
+.form-lookup-hits { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px; width: 100%; }
+.form-file-pick { display: flex; flex-direction: column; gap: 4px; }
+.form-section + .form-section { margin-top: 10px; }
+.form-section-title { margin: 0 0 4px; font-size: 13px; }
+.form-layout-table { table-layout: fixed; }
+.form-layout-table th { width: auto; }
+/* 인쇄: 문서 종이(appr-paper)만 A4 로. 가로 양식은 화면에서 @page 를 덮어쓴다 */
+@media print {
+  @page { size: A4; margin: 12mm; }
+  body * { visibility: hidden; }
+  .appr-paper, .appr-paper * { visibility: visible; }
+  .appr-paper { position: absolute; left: 0; top: 0; width: 100%; border: 0; padding: 0; }
+  .appr-paper button { display: none; }
+}
 .rte { border: 1px solid #cbd5e1; border-radius: 6px; background: #fff; }
 .rte-toolbar { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px; border-bottom: 1px solid #cbd5e1; background: #f8fafc; align-items: center; }
 .rte-toolbar input[type="color"] { width: 28px; height: 26px; padding: 0; border: 1px solid #cbd5e1; }

@@ -1,6 +1,9 @@
 package com.groupware.runtime.approval;
 
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.fasterxml.jackson.databind.node.ArrayNode;
+import com.fasterxml.jackson.databind.node.ObjectNode;
 import com.groupware.authz.annotation.RequireGroupwareAuthz;
 import com.groupware.authz.model.AuthContext;
 import com.groupware.authz.model.AuthzDecision;
@@ -21,6 +24,7 @@ import java.io.ByteArrayOutputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.*;
+import java.util.function.Function;
 
 /**
  * [전자결재] 양식 조회·관리자 추가, 문서 목록·기안·승인/반려/대결/전결, PDF 출력
@@ -41,6 +45,7 @@ public class ApprovalController {
     private final NotificationMailer mailer;
     private final ObjectMapper objectMapper;
     private final ApprovalLineResolver approvalLineResolver;
+    private final ApprovalLookupController lookups;
 
     public ApprovalController(
         JdbcTemplate jdbc,
@@ -48,7 +53,8 @@ public class ApprovalController {
         ResourceAuthorizer authorizer,
         NotificationMailer mailer,
         ObjectMapper objectMapper,
-        ApprovalLineResolver approvalLineResolver
+        ApprovalLineResolver approvalLineResolver,
+        ApprovalLookupController lookups
     ) {
         this.jdbc = jdbc;
         this.rlsAudit = rlsAudit;
@@ -56,6 +62,7 @@ public class ApprovalController {
         this.mailer = mailer;
         this.objectMapper = objectMapper;
         this.approvalLineResolver = approvalLineResolver;
+        this.lookups = lookups;
     }
 
     // ── 결재 양식 ─────────────────────────────────────────────
@@ -67,7 +74,7 @@ public class ApprovalController {
         rlsAudit.applyRls(ctx);
         // 분류(양식 선택 창의 트리)와 구조화 입력 정의(schema_json: fields·retentionYears·notes)도 함께 내려준다
         return jdbc.queryForList(
-            "SELECT f.form_id, f.company_code, f.form_code, f.form_name, f.workflow_type, f.min_security_level, f.created_at_utc, " +
+            "SELECT f.form_id, f.company_code, f.form_code, f.form_name, f.workflow_type, f.min_security_level, f.created_at_utc, f.current_version_id, " +
             "f.default_steps_json::text AS default_steps_json, f.schema_json::text AS schema_json, f.allow_trailing_agreement, " +
             "c.category_name, c.sort_order AS category_sort " +
             "FROM approval_form_templates f JOIN approval_form_categories c ON c.category_id = f.category_id " +
@@ -126,6 +133,8 @@ public class ApprovalController {
             "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?) RETURNING form_id",
             Long.class, categoryId, company, formCode, formName, wfType, schemaJson, stepsJson, minSec, ctx.userId()
         );
+        // 정의는 버전으로도 남긴다 (version 1 게시, current 지정)
+        ApprovalFormVersionController.publishSchema(jdbc, formId, schemaJson, ctx.userId());
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", String.valueOf(formId), "ADMIN_MANAGE", "ALLOW");
         return Map.of("formId", formId, "companyCode", company, "formCode", formCode, "formName", formName, "workflowType", wfType, "minSecurityLevel", minSec);
     }
@@ -165,6 +174,8 @@ public class ApprovalController {
             "schema_json = ?::jsonb, category_id = ?, allow_trailing_agreement = ? WHERE form_id = ?",
             formName, wfType, minSec, active, stepsJson, schemaJson, categoryId, trailing, formId
         );
+        // 기존 양식 화면에서 정의를 바꾸면 새 게시 버전으로 남긴다 (진행 중 문서는 저장 시점 스냅샷을 계속 쓴다)
+        if (req.get("schema") != null) ApprovalFormVersionController.publishSchema(jdbc, formId, schemaJson, ctx.userId());
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", String.valueOf(formId), "ADMIN_MANAGE", "ALLOW");
         Map<String, Object> out = new LinkedHashMap<>();
         out.put("formId", formId);
@@ -203,7 +214,7 @@ public class ApprovalController {
      * 같은 법인이라도 관여하지 않은 문서는 목록에 나오지 않는다 (제목·내용 노출 차단).
      * TODO 에는 최종 승인 뒤 내 후결 차례인 문서도 들어간다.
      */
-    private static final Map<String, String> BOX_CONDITIONS = Map.of(
+    static final Map<String, String> BOX_CONDITIONS = Map.of(
         "TODO", "((d.status = 'IN_PROGRESS' AND EXISTS (SELECT 1 FROM approval_line_steps s WHERE s.doc_id = d.doc_id " +
             "AND " + LINE_STEP + " AND s.step_order = d.current_step_order AND s.decision_status = 'PENDING' " +
             "AND (s.approver_user_id = :me OR s.approver_user_id IN (SELECT g.granter_user_id FROM approval_agencies g " +
@@ -282,6 +293,10 @@ public class ApprovalController {
                 "authorized_user_ids", participants(jdbc, ctx, doc, steps),
                 "resource_id", String.valueOf(docId)
             ));
+            // v2 양식 문서: 내 단계에서 숨김인 항목은 응답에서 뺀다. 지금 내가 결재하며 고칠 수 있는 항목 목록을 준다
+            List<String> editable = new ArrayList<>();
+            doc.put("payload_json", visiblePayload(ctx, doc, steps, editable));
+            doc.put("editable_fields", editable);
             doc.put("masked", !view.allowed());
             doc.put("attachments", !view.allowed() ? List.of() : jdbc.queryForList(
                 "SELECT file_id, original_name, file_size_bytes FROM approval_attachments WHERE doc_id = ? ORDER BY file_id", docId));
@@ -327,11 +342,11 @@ public class ApprovalController {
     // 조건 문자열은 서버 상수이고, 사용자 값(:me 사용자 ID, :dept 활성 부서)은 바인딩 파라미터로만 넣는다
     private static final java.util.regex.Pattern BIND = java.util.regex.Pattern.compile(":me|:dept");
 
-    private static String bindSql(String condition) {
+    static String bindSql(String condition) {
         return BIND.matcher(condition).replaceAll("?");
     }
 
-    private static Object[] bindArgs(AuthContext ctx, String condition) {
+    static Object[] bindArgs(AuthContext ctx, String condition) {
         List<Object> args = new ArrayList<>();
         args.add(ctx.activeCompanyCode());
         java.util.regex.Matcher m = BIND.matcher(condition);
@@ -465,7 +480,7 @@ public class ApprovalController {
         }
         Long formId = formNo.longValue();
         List<Map<String, Object>> forms = jdbc.queryForList(
-            "SELECT default_steps_json::text AS default_steps_json, schema_json::text AS schema_json, min_security_level, allow_trailing_agreement FROM approval_form_templates " +
+            "SELECT default_steps_json::text AS default_steps_json, schema_json::text AS schema_json, min_security_level, allow_trailing_agreement, current_version_id FROM approval_form_templates " +
             "WHERE form_id = ? AND active_yn = TRUE AND company_code IN ('ALL', ?)",
             formId, ctx.activeCompanyCode()
         );
@@ -478,8 +493,26 @@ public class ApprovalController {
         boolean urgent = Boolean.TRUE.equals(req.get("urgent"));
         boolean saveAsDraft = Boolean.TRUE.equals(req.get("saveAsDraft"));
         // 구조화 양식이면 항목 값을 양식 정의대로 검증·정규화한다 (필수 항목은 상신 때만, 사용일수는 서버 계산)
-        List<com.fasterxml.jackson.databind.JsonNode> fieldDefs = ApprovalFormFields.definitions(objectMapper, (String) form.get("schema_json"));
-        Map<String, Object> fields = ApprovalFormFields.validate(fieldDefs, req.get("fields"), !saveAsDraft);
+        String schemaJson = (String) form.get("schema_json");
+        List<JsonNode> fieldDefs = ApprovalFormFields.definitions(objectMapper, schemaJson);
+        // v2 단계 권한: 기안(DRAFT) 단계에서 editable 이 아닌 항목(예: 총무팀 확인란)은 받지 않고, 필수 검사도 editable 항목만
+        JsonNode permissions = objectMapper.readTree(schemaJson).path("permissions");
+        Function<String, String> holder = roleHolder(ctx.activeCompanyCode(), ctx.userId(), ctx.activeDeptId());
+        ApprovalFormAccess.Stage draftStage = ApprovalFormAccess.Stage.draft(ctx.userId());
+        if (req.get("fields") instanceof Map<?, ?> input) {
+            for (Object k : input.keySet()) {
+                if (!ApprovalFormAccess.EDITABLE.equals(ApprovalFormAccess.access(permissions, String.valueOf(k), draftStage, holder))) {
+                    throw new ResponseStatusException(HttpStatus.FORBIDDEN, "기안 단계에서 입력할 수 없는 항목입니다: " + k);
+                }
+            }
+        }
+        List<JsonNode> draftDefs = fieldDefs.stream()
+            .filter(d -> ApprovalFormAccess.EDITABLE.equals(ApprovalFormAccess.access(permissions, d.path("key").asText(), draftStage, holder))).toList();
+        Map<String, Object> fields = ApprovalFormFields.validate(draftDefs, req.get("fields"), !saveAsDraft);
+        // 사람·부서·조회·첨부 항목은 DB로 다시 확인하고 표시 이름을 서버 값으로 채운다
+        lookups.resolveRefs(ctx, draftDefs, fields, draftId);
+        Map<String, Object> snapshot = ApprovalFormFields.snapshotExtras(objectMapper, schemaJson);
+        Object formVersionId = form.get("current_version_id");
         String opinion = req.get("opinion") instanceof String o ? o.trim() : "";
         if (opinion.length() > 1000) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "기안의견은 1000자를 넘을 수 없습니다.");
@@ -532,18 +565,20 @@ public class ApprovalController {
             draftLine.put("viewerUserIds", resolved.viewerUserIds());
             draftLine.put("deptReferenceIds", deptReferenceIds);
             draftLine.put("receiverDeptIds", receiverDeptIds);
-            String draftPayload = objectMapper.writeValueAsString(Map.of("content", content, "fields", fields, "fieldDefs", fieldDefs, "draftLine", draftLine));
+            Map<String, Object> draftMap = new LinkedHashMap<>(Map.of("content", content, "fields", fields, "fieldDefs", fieldDefs, "draftLine", draftLine));
+            draftMap.putAll(snapshot);
+            String draftPayload = objectMapper.writeValueAsString(draftMap);
             if (draftId == null) {
                 draftId = jdbc.queryForObject(
-                    "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, is_urgent, doc_kind) " +
-                    "VALUES (NULL, ?, ?, ?, ?, ?, ?::jsonb, ?, 'DRAFT', ?, ?) RETURNING doc_id",
-                    Long.class, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, draftPayload, secLevel, urgent, docKind
+                    "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, is_urgent, doc_kind, form_version_id) " +
+                    "VALUES (NULL, ?, ?, ?, ?, ?, ?::jsonb, ?, 'DRAFT', ?, ?, ?) RETURNING doc_id",
+                    Long.class, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, draftPayload, secLevel, urgent, docKind, formVersionId
                 );
             } else {
                 jdbc.update(
-                    "UPDATE approval_documents SET dept_id = ?, form_id = ?, title = ?, payload_json = ?::jsonb, security_level = ?, is_urgent = ?, doc_kind = ? " +
+                    "UPDATE approval_documents SET dept_id = ?, form_id = ?, title = ?, payload_json = ?::jsonb, security_level = ?, is_urgent = ?, doc_kind = ?, form_version_id = ? " +
                     "WHERE doc_id = ? AND status = 'DRAFT'",
-                    ctx.activeDeptId(), formId, title, draftPayload, secLevel, urgent, docKind, draftId
+                    ctx.activeDeptId(), formId, title, draftPayload, secLevel, urgent, docKind, formVersionId, draftId
                 );
             }
             rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(draftId), "SAVE_DRAFT", "ALLOW");
@@ -557,22 +592,24 @@ public class ApprovalController {
         List<ApprovalLineResolver.ResolvedStep> line = resolved.steps();
         Long seq = jdbc.queryForObject("SELECT nextval('approval_doc_no_seq')", Long.class);
         String docNo = ctx.activeCompanyCode() + "-" + java.time.Year.now(java.time.ZoneOffset.UTC) + "-" + String.format("%06d", seq);
-        String payloadJson = objectMapper.writeValueAsString(Map.of("content", content, "fields", fields, "fieldDefs", fieldDefs, "opinion", opinion));
+        Map<String, Object> payloadMap = new LinkedHashMap<>(Map.of("content", content, "fields", fields, "fieldDefs", fieldDefs, "opinion", opinion));
+        payloadMap.putAll(snapshot);
+        String payloadJson = objectMapper.writeValueAsString(payloadMap);
 
         Long docId;
         if (draftId == null) {
             docId = jdbc.queryForObject(
-                "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, current_step_order, is_urgent, doc_kind) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, ?, 'IN_PROGRESS', 1, ?, ?) RETURNING doc_id",
-                Long.class, docNo, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, payloadJson, secLevel, urgent, docKind
+                "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, current_step_order, is_urgent, doc_kind, form_version_id) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, ?, 'IN_PROGRESS', 1, ?, ?, ?) RETURNING doc_id",
+                Long.class, docNo, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, payloadJson, secLevel, urgent, docKind, formVersionId
             );
         } else {
             // 기안일은 상신 시점으로 맞춘다
             jdbc.update(
                 "UPDATE approval_documents SET doc_no = ?, dept_id = ?, form_id = ?, title = ?, payload_json = ?::jsonb, security_level = ?, " +
-                "is_urgent = ?, doc_kind = ?, status = 'IN_PROGRESS', current_step_order = 1, created_at_utc = (NOW() AT TIME ZONE 'UTC') " +
+                "is_urgent = ?, doc_kind = ?, form_version_id = ?, status = 'IN_PROGRESS', current_step_order = 1, created_at_utc = (NOW() AT TIME ZONE 'UTC') " +
                 "WHERE doc_id = ? AND status = 'DRAFT'",
-                docNo, ctx.activeDeptId(), formId, title, payloadJson, secLevel, urgent, docKind, draftId
+                docNo, ctx.activeDeptId(), formId, title, payloadJson, secLevel, urgent, docKind, formVersionId, draftId
             );
             docId = draftId;
         }
@@ -626,7 +663,9 @@ public class ApprovalController {
         // 대외비 문서는 메일 제목·본문에 내용을 싣지 않는다 (메일은 사내망/정규직 조건 밖으로 전달될 수 있음)
         String mailBody = "신규 결재 문서가 상신되었습니다.\n보안등급: " + secLevel
             + ("CONFIDENTIAL".equals(secLevel) ? "\n내용: [대외비] 그룹웨어에서 확인하세요."
-                : "\n" + ApprovalFormFields.summary(fieldDefs, fields) + (content.isBlank() ? "" : "\n내용: " + content)
+                : "\n" + ApprovalFormFields.summary(fieldDefs.stream()
+                    .filter(d -> !ApprovalFormAccess.hiddenSomewhere(permissions, d.path("key").asText())).toList(), fields)
+                    + (content.isBlank() ? "" : "\n내용: " + content)
                     + (opinion.isEmpty() ? "" : "\n기안의견: " + opinion));
         // 요청 알림은 1단계(병렬 합의면 그 단계의 모두)에게만, 참조 알림은 참조자에게 (열람자는 최종 승인 때) 발송
         for (ApprovalLineResolver.ResolvedStep first : line) {
@@ -684,7 +723,8 @@ public class ApprovalController {
         // 합의 단계의 반대(REJECT)도 문서를 반려로 끝낸다 (DISAGREED 단계 기록)
         // 1) 활성 법인 문서만, 동시 처리 방지를 위해 행 잠금
         List<Map<String, Object>> docs = jdbc.queryForList(
-            "SELECT d.doc_no, d.title, d.drafter_user_id, d.company_code, d.status, d.current_step_order, d.security_level, d.is_urgent, f.workflow_type " +
+            "SELECT d.doc_no, d.title, d.drafter_user_id, d.company_code, d.dept_id, d.status, d.current_step_order, d.security_level, d.is_urgent, f.workflow_type, " +
+            "d.payload_json::text AS payload_json " +
             "FROM approval_documents d JOIN approval_form_templates f ON f.form_id = d.form_id " +
             "WHERE d.doc_id = ? AND d.company_code = ? FOR UPDATE OF d",
             docId, ctx.activeCompanyCode()
@@ -765,6 +805,10 @@ public class ApprovalController {
         // 반려·반대는 사유가 있어야 한다 (결재선에 이름 아래 표시, 기안자 알림 메일에 포함)
         if ("REJECT".equals(action) && comment.isBlank()) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, isAgreement ? "반대 사유를 입력하세요." : "반려 사유를 입력하세요.");
+        }
+        // 결재 단계 항목 입력 (v2 양식의 단계 권한 editable 항목만, 스냅샷 기준)
+        if (req.get("fields") != null) {
+            applyStepFields(ctx, docId, doc, approver, String.valueOf(myStep.get("step_type")), currentOrder, req.get("fields"));
         }
         String stepStatus = switch (action) {
             case "REJECT" -> isAgreement ? "DISAGREED" : "REJECTED";
@@ -1011,14 +1055,112 @@ public class ApprovalController {
         }
     }
 
+    // ── 양식 단계 권한 (S02) ──────────────────────────────────
+
+    /** 이 문서에서 역할을 맡는 사람 (필드 권한 role 판정용). 문서의 법인·기안자·기안 부서 기준, 요청 값은 쓰지 않는다 */
+    private Function<String, String> roleHolder(String company, String drafter, String deptId) {
+        Map<String, String> cache = new HashMap<>();
+        return role -> cache.computeIfAbsent(role, r -> approvalLineResolver.approverForRole(company, drafter, deptId, r).orElse(""));
+    }
+
+    /**
+     * v2 문서 payload 에서 요청자의 단계에 숨김인 항목을 뺀 JSON (값과 정의 모두). 단계 권한이 없는 문서는 원문 그대로.
+     * editableOut 이 있으면 지금 요청자가 결재할 차례인 단계(지정자 또는 유효 대결자)에서 고칠 수 있는 항목을 담는다.
+     */
+    private String visiblePayload(AuthContext ctx, Map<String, Object> doc, List<Map<String, Object>> steps, List<String> editableOut) {
+        String raw = String.valueOf(doc.get("payload_json"));
+        JsonNode root;
+        try {
+            root = objectMapper.readTree(raw);
+        } catch (Exception e) {
+            return raw;
+        }
+        JsonNode permissions = root.path("formPermissions");
+        if (!(root instanceof ObjectNode payload) || !permissions.isArray() || permissions.isEmpty()) return raw;
+        String company = String.valueOf(doc.get("company_code"));
+        String security = String.valueOf(doc.get("security_level"));
+        Function<String, String> holder = roleHolder(company, String.valueOf(doc.get("drafter_user_id")), String.valueOf(doc.get("dept_id")));
+        String me = ctx.userId();
+        List<ApprovalFormAccess.Stage> stages = new ArrayList<>();
+        ApprovalFormAccess.Stage acting = null;
+        if (me.equals(String.valueOf(doc.get("drafter_user_id")))) stages.add(ApprovalFormAccess.Stage.draft(me));
+        for (Map<String, Object> s : steps) {
+            String type = String.valueOf(s.get("step_type"));
+            String approver = s.get("approver_user_id") == null ? null : String.valueOf(s.get("approver_user_id"));
+            int order = ((Number) s.get("step_order")).intValue();
+            boolean line = "APPROVAL".equals(type) || "AGREEMENT".equals(type);
+            boolean pending = line && "PENDING".equals(String.valueOf(s.get("decision_status")));
+            boolean mine = me.equals(approver) || me.equals(String.valueOf(s.get("acted_by_user_id")))
+                || ("DEPT_REFERENCE".equals(type) && ctx.activeDeptId() != null && ctx.activeDeptId().equals(String.valueOf(s.get("target_dept_id"))))
+                || (pending && approver != null && hasValidAgency(company, approver, me, security));
+            if (!mine) continue;
+            ApprovalFormAccess.Stage stage = ApprovalFormAccess.Stage.ofStep(type, order, approver);
+            stages.add(stage);
+            if (pending && "IN_PROGRESS".equals(String.valueOf(doc.get("status"))) && doc.get("current_step_order") instanceof Number cur && cur.intValue() == order) {
+                acting = stage;
+            }
+        }
+        ArrayNode kept = objectMapper.createArrayNode();
+        for (JsonNode d : payload.path("fieldDefs")) {
+            String key = d.path("key").asText();
+            if (ApprovalFormAccess.HIDDEN.equals(ApprovalFormAccess.viewAccess(permissions, key, stages, holder))) {
+                if (payload.path("fields") instanceof ObjectNode values) values.remove(key);
+                continue;
+            }
+            kept.add(d);
+            if (editableOut != null && acting != null
+                && ApprovalFormAccess.EDITABLE.equals(ApprovalFormAccess.access(permissions, key, acting, holder))) {
+                editableOut.add(key);
+            }
+        }
+        payload.set("fieldDefs", kept);
+        return payload.toString();
+    }
+
+    /**
+     * 결재 처리와 함께 받은 항목 값 (v2 양식). 처리하는 단계에서 editable 인 항목만, 문서 스냅샷 정의로 검증한다.
+     * 단계 권한이 없는 문서(v1)는 결재 단계 기본값이 readonly 라 어떤 항목도 바꿀 수 없다.
+     */
+    private void applyStepFields(AuthContext ctx, Long docId, Map<String, Object> doc, String approver, String stepType, int order, Object raw) {
+        if (!(raw instanceof Map<?, ?> input)) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "항목 값 형식이 올바르지 않습니다.");
+        if (input.isEmpty()) return;
+        ObjectNode payload;
+        try {
+            payload = (ObjectNode) objectMapper.readTree(String.valueOf(doc.get("payload_json")));
+        } catch (Exception e) {
+            throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "문서 내용을 읽을 수 없습니다.");
+        }
+        List<JsonNode> defs = new ArrayList<>();
+        payload.path("fieldDefs").forEach(defs::add);
+        Map<String, Object> normalized = ApprovalFormFields.validate(defs, input, false);
+        Function<String, String> holder = roleHolder(String.valueOf(doc.get("company_code")), String.valueOf(doc.get("drafter_user_id")), String.valueOf(doc.get("dept_id")));
+        ApprovalFormAccess.Stage stage = ApprovalFormAccess.Stage.ofStep(stepType, order, approver);
+        for (Object k : input.keySet()) {
+            if (!ApprovalFormAccess.EDITABLE.equals(ApprovalFormAccess.access(payload.path("formPermissions"), String.valueOf(k), stage, holder))) {
+                throw new ResponseStatusException(HttpStatus.FORBIDDEN, "이 결재 단계에서 고칠 수 없는 항목입니다: " + k);
+            }
+        }
+        lookups.resolveRefs(ctx, defs, normalized, docId);
+        ObjectNode values = payload.path("fields") instanceof ObjectNode f ? f : payload.putObject("fields");
+        for (Object k : input.keySet()) {
+            String key = String.valueOf(k);
+            if (normalized.containsKey(key)) values.set(key, objectMapper.valueToTree(normalized.get(key)));
+            else values.remove(key);
+        }
+        jdbc.update("UPDATE approval_documents SET payload_json = ?::jsonb WHERE doc_id = ?", payload.toString(), docId);
+    }
+
     @GetMapping("/approvals/documents/{docId}/pdf")
     @Transactional(readOnly = true)
     @RequireGroupwareAuthz(resource = "APPROVAL_DOC", action = "DOWNLOAD")
     public ResponseEntity<byte[]> exportApprovalPdf(AuthContext ctx, @PathVariable Long docId) {
         rlsAudit.applyRls(ctx);
         List<Map<String, Object>> docs = jdbc.queryForList(
-            "SELECT doc_id, doc_no, company_code, dept_id, title, security_level, status, drafter_user_id, payload_json::text AS payload_json, created_at_utc " +
-            "FROM approval_documents WHERE doc_id = ? AND company_code = ?",
+            "SELECT d.doc_id, d.doc_no, d.company_code, d.dept_id, d.title, d.security_level, d.status, d.drafter_user_id, d.payload_json::text AS payload_json, d.created_at_utc, " +
+            "f.form_name, u.full_name AS drafter_name, dd.dept_name " +
+            "FROM approval_documents d JOIN approval_form_templates f ON d.form_id = f.form_id " +
+            "LEFT JOIN erp_users u ON u.user_id = d.drafter_user_id LEFT JOIN erp_departments dd ON dd.dept_id = d.dept_id " +
+            "WHERE d.doc_id = ? AND d.company_code = ?",
             docId, ctx.activeCompanyCode()
         );
         if (docs.isEmpty()) {
@@ -1037,17 +1179,21 @@ public class ApprovalController {
         rlsAudit.recordAuditIndependently(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(docId), "DOWNLOAD", "ALLOW");
 
         try (ByteArrayOutputStream baos = new ByteArrayOutputStream()) {
-            Document pdf = new Document();
+            List<Map<String, Object>> pdfSteps = jdbc.queryForList(
+                "SELECT s.step_order, s.approver_user_id, s.acted_by_user_id, s.step_type, s.decision_status, s.target_dept_id, u.full_name AS approver_name " +
+                "FROM approval_line_steps s LEFT JOIN erp_users u ON u.user_id = s.approver_user_id WHERE s.doc_id = ? ORDER BY s.step_order", docId);
+            // 요청자 단계에서 숨김인 항목은 빼고 그린다 (화면과 같은 판정)
+            com.fasterxml.jackson.databind.JsonNode payload = objectMapper.readTree(visiblePayload(ctx, doc, pdfSteps, null));
+            List<Map<String, Object>> box = pdfSteps.stream()
+                .filter(s -> "APPROVAL".equals(s.get("step_type")) || "AGREEMENT".equals(s.get("step_type"))).toList();
+            Document pdf = new Document(ApprovalPdfLayout.pageSize(payload), 36, 36, 36, 36);
             PdfWriter writer = PdfWriter.getInstance(pdf, baos);
             // 유출 추적 워터마크: 내려받은 사람(서버가 아는 사용자 ID)·법인·UTC 시각·보안등급. 요청 값은 쓰지 않는다
             writer.setPageEvent(new Watermark("USER " + ctx.userId() + " / " + ctx.activeCompanyCode() + " / "
                 + Instant.now().truncatedTo(java.time.temporal.ChronoUnit.SECONDS) + " / " + doc.get("security_level")));
             pdf.open();
             pdf.add(new Paragraph("[SECURITY: " + doc.get("security_level") + " | USER: " + ctx.userId() + " | UTC: " + Instant.now() + "]"));
-            pdf.add(new Paragraph("Document No: " + doc.get("doc_no")));
-            pdf.add(new Paragraph("Title: " + doc.get("title")));
-            pdf.add(new Paragraph("Status: " + doc.get("status")));
-            pdf.add(new Paragraph("Payload: " + ApprovalFormFields.plainPayload(objectMapper, (String) doc.get("payload_json"))));
+            ApprovalPdfLayout.write(pdf, doc, payload, box, objectMapper);
             pdf.close();
 
             HttpHeaders headers = new HttpHeaders();

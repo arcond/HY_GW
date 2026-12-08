@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { ApprovalFormTemplate, CompanyCode, FormCategory, LineEntryType, OrgTree, RoleDeptMapping, SecurityLevel, TemplateStep, useGroupware } from "../context/GroupwareContext";
 import { memberLabel } from "../components/ApprovalLineDialog";
-import { FormDesign, FormDesigner, designFromForm, designToPayload, emptyDesign } from "../components/FormDesigner";
+import { FormVersionPanel } from "../components/FormVersionPanel";
+import { FormDesign,FormDesigner, designFromForm, designToPayload, emptyDesign } from "../components/FormDesigner";
 
 const ROLE_LABEL: Record<string, string> = { DEPT_HEAD: "기안자 부서장", ENTITY_HEAD: "법인장", GA_TEAM: "총무팀 (역할 매핑 부서장)" };
 const DEFAULT_STEPS: TemplateStep[] = [{ type: "APPROVAL", role: "DEPT_HEAD" }, { type: "APPROVAL", role: "ENTITY_HEAD" }];
@@ -218,6 +219,7 @@ const FormsAdmin: React.FC = () => {
               <label>분류 · 입력 항목 (항목이 없으면 본문 입력 양식)</label>
               <FormDesigner value={draft.design} onChange={(design) => set({ design })} categories={categories} />
             </div>
+            {draft.formId != null && <FormVersionPanel formId={draft.formId} />}
             {error && <div role="alert" className="designer-error">{error}</div>}
             <div style={{ marginTop: 10 }}>{actions}</div>
           </>
