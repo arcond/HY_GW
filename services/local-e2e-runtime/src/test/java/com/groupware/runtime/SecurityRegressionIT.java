@@ -1107,6 +1107,155 @@ class SecurityRegressionIT {
         }
     }
 
+    // ---------------------------------------------------------------- 전자결재 S01 (이력·회수·재기안·대결·부서참조·공문·역할매핑·워터마크)
+
+    private String docPath(long docId, String action) {
+        return "/approvals/documents/" + docId + "/" + action;
+    }
+
+    @Test @Order(56)
+    void 결재_이력은_참여자만_보고_회수와_재기안은_기안자만_상태규칙대로() throws Exception {
+        long docId = leaveDraft("s01-withdraw", "INTERNAL");
+        submitDraft(docId, "s01-withdraw", "INTERNAL");
+
+        assertThat(json(get("/bff/v1" + docPath(docId, "history")).with(internal(staffKr())), 200).isArray()).isTrue();
+        mvc.perform(get("/bff/v1" + docPath(docId, "history")).with(internal(ceoKr()))).andExpect(status().isForbidden());
+
+        // 회수: 기안자 아니면 404, 1단계 미처리면 DRAFT 로
+        json(postJson(docPath(docId, "withdraw"), Map.of()).with(internal(adminKr())), 404);
+        assertThat(json(postJson(docPath(docId, "withdraw"), Map.of()).with(staffKr()), 200).get("status").asText()).isEqualTo("DRAFT");
+        assertThat(contains(box("TEMP", staffKr()), docId)).isTrue();
+        assertThat(contains(box("TODO", adminKr()), docId)).isFalse();
+
+        // 재상신 → 진행 중에는 재기안 409, 완료 뒤 회수 409
+        submitDraft(docId, "s01-withdraw", "INTERNAL");
+        json(postJson(docPath(docId, "redraft"), Map.of()).with(staffKr()), 409);
+        decide(docId, "APPROVE", adminKr(), 200);
+        json(postJson(docPath(docId, "withdraw"), Map.of()).with(staffKr()), 409);
+
+        // 재기안: 기안자만, 새 임시 저장 문서가 원문서를 가리킨다
+        json(postJson(docPath(docId, "redraft"), Map.of()).with(internal(adminKr())), 404);
+        JsonNode re = json(postJson(docPath(docId, "redraft"), Map.of()).with(staffKr()), 200);
+        long newId = re.get("docId").asLong();
+        assertThat(newId).isNotEqualTo(docId);
+        assertThat(findDoc(box("TEMP", staffKr()), newId).get("origin_doc_id").asLong()).isEqualTo(docId);
+        assertThat(json(get("/bff/v1" + docPath(docId, "history")).with(internal(staffKr())), 200).toString())
+            .contains("WITHDRAW").contains("REDRAFT");
+    }
+
+    @Test @Order(57)
+    void 대결_설정은_서버가_위임자를_정하고_대결자가_대신_결재한다() throws Exception {
+        String to = java.time.OffsetDateTime.now().plusDays(1).toString();
+        json(postJson("/approvals/agencies", Map.of("agencyUserId", "admin.kr", "validTo", to)).with(adminKr()), 400);
+        json(postJson("/approvals/agencies", Map.of("agencyUserId", "staff.vn", "validTo", to)).with(adminKr()), 422);
+        json(postJson("/approvals/agencies", Map.of("agencyUserId", "ceo.kr",
+            "validTo", java.time.OffsetDateTime.now().plusDays(91).toString())).with(adminKr()), 400);
+
+        long docId = leaveDraft("s01-agency", "INTERNAL");
+        submitDraft(docId, "s01-agency", "INTERNAL");
+        // 대결 설정 전에는 ceo.kr 이 처리할 수 없다
+        decide(docId, "DELEGATE", ceoKr(), 403);
+
+        // 본문에 granterUserId 를 넣어도 위임자는 로그인 사용자(admin.kr)
+        long agencyId = json(postJson("/approvals/agencies", Map.of("agencyUserId", "ceo.kr", "granterUserId", "staff.kr",
+            "validTo", to)).with(adminKr()), 200).get("agencyId").asLong();
+        assertThat(dbString("SELECT granter_user_id FROM approval_agencies WHERE agency_id = " + agencyId)).isEqualTo("admin.kr");
+        assertThat(json(get("/bff/v1/approvals/agencies").with(ceoKr()), 200).toString()).contains("\"agency_id\":" + agencyId);
+
+        assertThat(decide(docId, "DELEGATE", ceoKr(), 200).get("status").asText()).isEqualTo("APPROVED");
+
+        json(deleteReq("/approvals/agencies/" + agencyId).with(ceoKr()), 404);
+        json(deleteReq("/approvals/agencies/" + agencyId).with(adminKr()), 200);
+    }
+
+    @Test @Order(58)
+    void 부서_참조는_해당_부서원만_참조함과_PDF로_본다() throws Exception {
+        long hrRef = leaveDraft("s01-dept-ref", "INTERNAL");
+        // 다른 법인 부서는 지정할 수 없다
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        json(putJson("/approvals/documents/" + hrRef, Map.of("formId", leaveId, "title", "s01-dept-ref", "content", "x",
+            "securityLevel", "INTERNAL", "deptReferenceIds", List.of("DEPT-VN-OPS"))).with(staffKr()), 422);
+        submitDraft(hrRef, "s01-dept-ref", "INTERNAL", "deptReferenceIds", List.of("DEPT-KR-HR"));
+
+        // ceo.kr(인사부) 는 상신 직후부터 참조함·PDF 허용
+        assertThat(contains(box("REFERENCE", ceoKr()), hrRef)).isTrue();
+        mvc.perform(get("/bff/v1/approvals/documents/" + hrRef + "/pdf").with(internal(ceoKr()))).andExpect(status().isOk());
+
+        // IT 부서 참조 문서는 ceo.kr 에게 보이지 않는다
+        long itRef = leaveDraft("s01-dept-ref-it", "INTERNAL");
+        submitDraft(itRef, "s01-dept-ref-it", "INTERNAL", "deptReferenceIds", List.of("DEPT-KR-IT"));
+        assertThat(contains(box("REFERENCE", ceoKr()), itRef)).isFalse();
+        mvc.perform(get("/bff/v1/approvals/documents/" + itRef + "/pdf").with(internal(ceoKr()))).andExpect(status().isForbidden());
+    }
+
+    @Test @Order(59)
+    void 공문은_결재_완료_뒤_수신부서에서만_접수하고_담당자가_처리한다() throws Exception {
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        // 수신 부서 없는 공문 상신, 알 수 없는 문서 종류는 400
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "s01-out-none", "docKind", "OUTBOUND")).with(staffKr()), 400);
+        json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "s01-out-bad", "docKind", "MEMO")).with(staffKr()), 400);
+
+        long docId = json(postJson("/approvals/documents", Map.of("formId", leaveId, "title", "s01-out", "docKind", "OUTBOUND",
+            "receiverDeptIds", List.of("DEPT-KR-HR"))).with(staffKr()), 200).get("docId").asLong();
+        assertThat(contains(box("RECEIVED", ceoKr()), docId)).isFalse();
+
+        decide(docId, "APPROVE", adminKr(), 200);
+        JsonNode receipt = findDoc(box("RECEIVED", ceoKr()), docId).get("receipts").get(0);
+        assertThat(receipt.get("status").asText()).isEqualTo("RECEIVED");
+        long receiptId = receipt.get("receipt_id").asLong();
+
+        // 수신 부서가 아니면 404, 수신 부서원이 아닌 담당자는 422, 미지정 처리 완료는 409
+        json(postJson("/approvals/receipts/" + receiptId + "/assign", Map.of("assigneeUserId", "staff.kr")).with(staffKr()), 404);
+        json(postJson("/approvals/receipts/" + receiptId + "/assign", Map.of("assigneeUserId", "staff.vn")).with(staffVn()), 404);
+        json(postJson("/approvals/receipts/" + receiptId + "/assign", Map.of("assigneeUserId", "staff.kr")).with(ceoKr()), 422);
+        json(postJson("/approvals/receipts/" + receiptId + "/complete", Map.of()).with(ceoKr()), 409);
+
+        json(postJson("/approvals/receipts/" + receiptId + "/assign", Map.of("assigneeUserId", "ceo.kr")).with(ceoKr()), 200);
+        assertThat(json(postJson("/approvals/receipts/" + receiptId + "/complete", Map.of()).with(ceoKr()), 200)
+            .get("status").asText()).isEqualTo("DONE");
+
+        // DB 계층: 다른 법인 세션에서는 수신 행이 보이지 않는다
+        try (Connection c = appConnection()) {
+            c.setAutoCommit(false);
+            try (Statement st = c.createStatement()) {
+                st.execute("SELECT set_config('app.current_company_code', 'VN', true)");
+                try (ResultSet rs = st.executeQuery("SELECT COUNT(*) FROM approval_receipts WHERE receipt_id = " + receiptId)) {
+                    rs.next();
+                    assertThat(rs.getInt(1)).isZero();
+                }
+            }
+            c.rollback();
+        }
+    }
+
+    @Test @Order(60)
+    void 결재_역할_부서_매핑은_법인_관리자만_같은_법인_부서로() throws Exception {
+        json(putJson("/admin/approval-role-depts", Map.of("roleCode", "LEGAL_TEAM", "deptId", "DEPT-KR-HR")).with(staffKr()), 403);
+        json(putJson("/admin/approval-role-depts", Map.of("roleCode", "LEGAL_TEAM", "deptId", "DEPT-VN-OPS")).with(adminKr()), 422);
+        json(putJson("/admin/approval-role-depts", Map.of("roleCode", "DEPT_HEAD", "deptId", "DEPT-KR-HR")).with(adminKr()), 400);
+        json(putJson("/admin/approval-role-depts", Map.of("roleCode", "legal-team!", "deptId", "DEPT-KR-HR")).with(adminKr()), 400);
+
+        json(putJson("/admin/approval-role-depts", Map.of("roleCode", "LEGAL_TEAM", "deptId", "DEPT-KR-HR")).with(adminKr()), 200);
+        assertThat(json(get("/bff/v1/admin/approval-role-depts").with(adminKr()), 200).toString()).contains("LEGAL_TEAM").contains("DEPT-KR-HR");
+        json(putJson("/admin/approval-role-depts", Map.of("roleCode", "LEGAL_TEAM", "deptId", "")).with(adminKr()), 200);
+        assertThat(json(get("/bff/v1/admin/approval-role-depts").with(adminKr()), 200).toString()).doesNotContain("LEGAL_TEAM");
+    }
+
+    @Test @Order(61)
+    void 결재_PDF에는_내려받은_사용자_워터마크가_찍힌다() throws Exception {
+        long docId = leaveDraft("s01-watermark", "INTERNAL");
+        submitDraft(docId, "s01-watermark", "INTERNAL");
+        byte[] pdf = mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(internal(staffKr())))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        com.lowagie.text.pdf.PdfReader reader = new com.lowagie.text.pdf.PdfReader(pdf);
+        try {
+            String page = new String(reader.getPageContent(1), java.nio.charset.StandardCharsets.ISO_8859_1);
+            assertThat(page).contains("USER staff.kr / KR /").contains("INTERNAL");
+        } finally {
+            reader.close();
+        }
+    }
+
     // ---------------------------------------------------------------- 헬퍼
 
     private static Connection appConnection() throws SQLException {

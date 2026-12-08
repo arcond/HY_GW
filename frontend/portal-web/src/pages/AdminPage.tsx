@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { ApprovalFormTemplate, CompanyCode, FormCategory, LineEntryType, OrgTree, SecurityLevel, TemplateStep, useGroupware } from "../context/GroupwareContext";
+import { ApprovalFormTemplate, CompanyCode, FormCategory, LineEntryType, OrgTree, RoleDeptMapping, SecurityLevel, TemplateStep, useGroupware } from "../context/GroupwareContext";
 import { memberLabel } from "../components/ApprovalLineDialog";
 import { FormDesign, FormDesigner, designFromForm, designToPayload, emptyDesign } from "../components/FormDesigner";
 
-const ROLE_LABEL: Record<string, string> = { DEPT_HEAD: "기안자 부서장", ENTITY_HEAD: "법인장" };
+const ROLE_LABEL: Record<string, string> = { DEPT_HEAD: "기안자 부서장", ENTITY_HEAD: "법인장", GA_TEAM: "총무팀 (역할 매핑 부서장)" };
 const DEFAULT_STEPS: TemplateStep[] = [{ type: "APPROVAL", role: "DEPT_HEAD" }, { type: "APPROVAL", role: "ENTITY_HEAD" }];
 
 /** 양식 기본 결재선 편집: 단계마다 결재/합의 + 역할 또는 특정인. 특정인은 법인 양식에서만 (ALL 양식은 법인마다 사람이 달라서) */
@@ -56,10 +56,12 @@ const COMPANY_OPTIONS: [CompanyCode | "ALL", string][] = [
 interface FormDraft {
   formId: number | null; companyCode: CompanyCode | "ALL"; formCode: string; formName: string;
   workflowType: WorkflowType; minSecurityLevel: SecurityLevel; steps: TemplateStep[]; design: FormDesign;
+  /** 결재 뒤 합의 허용 (예: 부서장 결재 → 총무팀 합의) */
+  allowTrailingAgreement: boolean;
 }
 const newDraft = (): FormDraft => ({
   formId: null, companyCode: "ALL", formCode: "", formName: "", workflowType: "STANDARD", minSecurityLevel: "INTERNAL",
-  steps: DEFAULT_STEPS, design: emptyDesign(),
+  steps: DEFAULT_STEPS, design: emptyDesign(), allowTrailingAgreement: false,
 });
 
 /** 결재양식 관리: 왼쪽 양식 목록에서 고르면 오른쪽에서 바로 보고 고친다 */
@@ -86,6 +88,7 @@ const FormsAdmin: React.FC = () => {
       formId: f.formId, companyCode: f.companyCode, formCode: f.formCode, formName: f.formName,
       workflowType: f.workflowType, minSecurityLevel: f.minSecurityLevel, steps: f.defaultSteps,
       design: designFromForm(f, categories.find((c) => c.categoryName === f.category)?.categoryCode ?? ""),
+      allowTrailingAgreement: f.allowTrailingAgreement === true,
     });
   };
   const pick = (f: ApprovalFormTemplate) => { if (draft?.formId !== f.formId && leaveOk()) open(f); };
@@ -113,6 +116,7 @@ const FormsAdmin: React.FC = () => {
         await updateApprovalForm(draft.formId, {
           ...payload, schema: payload.schema ?? { fields: [] },
           formName: draft.formName.trim(), workflowType: draft.workflowType, minSecurityLevel: draft.minSecurityLevel, defaultSteps: steps,
+          allowTrailingAgreement: draft.allowTrailingAgreement,
         });
         setBase(JSON.stringify(draft));
         setNotice("저장했습니다.");
@@ -203,6 +207,12 @@ const FormsAdmin: React.FC = () => {
             <div className="field">
               <label>기본 결재선 (기안자가 상신할 때 바꿀 수 있음{draft.companyCode === "ALL" ? ", 전사 공통 양식은 역할만" : ""})</label>
               <TemplateStepsEditor steps={draft.steps} onChange={(steps) => set({ steps })} allowPerson={draft.companyCode !== "ALL"} org={org} />
+              {draft.formId != null && (
+                <label style={{ display: "block", marginTop: 6, fontSize: 12.5 }}>
+                  <input type="checkbox" checked={draft.allowTrailingAgreement} onChange={(e) => set({ allowTrailingAgreement: e.target.checked })} />
+                  {" "}결재 뒤 합의 허용 (예: 부서장 결재 → 총무팀 합의. 끄면 마지막 단계는 결재여야 함)
+                </label>
+              )}
             </div>
             <div className="field">
               <label>분류 · 입력 항목 (항목이 없으면 본문 입력 양식)</label>
@@ -213,6 +223,52 @@ const FormsAdmin: React.FC = () => {
           </>
         )}
       </div>
+    </div>
+  );
+};
+
+/**
+ * 결재 역할 → 부서 매핑 (활성 법인). 예: GA_TEAM = 총무팀 → 결재선의 "총무팀" 단계가 그 부서의 부서장으로 풀린다.
+ * 매핑이 없으면 그 역할을 쓰는 양식은 상신할 수 없다 (서버 422). 같은 법인 활성 부서인지는 서버가 검증한다.
+ */
+const RoleDeptAdmin: React.FC = () => {
+  const { loadRoleDepts, saveRoleDept, loadOrg, activeCompany } = useGroupware();
+  const [rows, setRows] = useState<RoleDeptMapping[]>([]);
+  const [org, setOrg] = useState<OrgTree | null>(null);
+  const [role, setRole] = useState("GA_TEAM");
+  const [dept, setDept] = useState("");
+  const reload = () => loadRoleDepts().then(setRows).catch(() => setRows([]));
+  useEffect(() => { void reload(); loadOrg().then(setOrg).catch(() => setOrg(null)); }, [activeCompany]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const save = async (roleCode: string, deptId: string) => {
+    try { await saveRoleDept(roleCode, deptId); setDept(""); await reload(); }
+    catch (e) { alert(`저장이 거부되었습니다: ${e instanceof Error ? e.message : String(e)}`); }
+  };
+
+  return (
+    <div className="card" style={{ marginTop: 16 }}>
+      <div className="card-header"><span className="card-title">결재 역할 부서 매핑 ({activeCompany})</span></div>
+      <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+        <input aria-label="역할 코드" value={role} onChange={(e) => setRole(e.target.value.toUpperCase())} placeholder="예: GA_TEAM" style={{ width: 160 }} />
+        <select aria-label="매핑 부서" value={dept} onChange={(e) => setDept(e.target.value)}>
+          <option value="">부서 선택</option>
+          {(org?.departments ?? []).map((d) => <option key={d.deptId} value={d.deptId}>{d.deptName} ({d.deptId})</option>)}
+        </select>
+        <button type="button" className="btn btn-primary btn-sm" disabled={!role.trim() || !dept} onClick={() => void save(role.trim(), dept)}>저장</button>
+      </div>
+      <table className="table" style={{ marginTop: 10 }}>
+        <thead><tr><th>역할</th><th>부서</th><th /></tr></thead>
+        <tbody>
+          {rows.length === 0 && <tr><td colSpan={3} style={{ color: "#64748b" }}>매핑이 없습니다. 휴가신청서의 총무팀 합의를 쓰려면 GA_TEAM 을 매핑하세요.</td></tr>}
+          {rows.map((r) => (
+            <tr key={r.roleCode}>
+              <td>{ROLE_LABEL[r.roleCode] ? `${r.roleCode} · ${ROLE_LABEL[r.roleCode]}` : r.roleCode}</td>
+              <td>{r.deptName} <small>({r.deptId})</small></td>
+              <td><button type="button" className="btn btn-sm btn-danger" onClick={() => { if (confirm(`${r.roleCode} 매핑을 삭제하시겠습니까?`)) void save(r.roleCode, ""); }}>삭제</button></td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 };
@@ -312,5 +368,5 @@ export const AdminPage: React.FC<{ section: "forms" | "boards" }> = ({ section }
       </div>
     );
   }
-  return section === "forms" ? <FormsAdmin /> : <BoardsAdmin />;
+  return section === "forms" ? <><FormsAdmin /><RoleDeptAdmin /></> : <BoardsAdmin />;
 };

@@ -2,8 +2,10 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import {
   ApprovalBox, ApprovalComment, ApprovalDocument, ApprovalStep, FormFieldValues, OrgTree, SecurityLevel, useGroupware,
 } from "../context/GroupwareContext";
-import { ApprovalLineDialog, ApprovalLineValue, LINE_TYPE_LABEL, memberLabel } from "../components/ApprovalLineDialog";
+import { ApprovalLineDialog, ApprovalLineValue, LINE_TYPE_LABEL, deptLabel as deptName, memberLabel } from "../components/ApprovalLineDialog";
 import { FormPickerDialog } from "../components/FormPickerDialog";
+import { DocumentHistoryTab } from "../components/DocumentHistoryTab";
+import { AgencySettings } from "../components/AgencySettings";
 import { FormFieldsInput, FormFieldsView, missingRequired } from "../components/FormFields";
 
 const SEC_ORDER: SecurityLevel[] = ["PUBLIC", "INTERNAL", "CONFIDENTIAL"];
@@ -24,9 +26,17 @@ const NAV: { group: string; items: NavItem[] }[] = [
   ] },
   { group: "부서 문서함", items: [
     { box: "DEPT_DONE", label: "기안 완료함" },
+    { box: "RECEIVED", label: "수신 문서함" },
   ] },
 ];
-const isRefStep = (s: ApprovalStep) => s.stepType === "REFERENCE" || s.stepType === "VIEWER";
+const isRefStep = (s: ApprovalStep) => s.stepType === "REFERENCE" || s.stepType === "VIEWER" || s.stepType === "DEPT_REFERENCE";
+/** 결재란·순서 진행에 들어가는 단계 (후결·참조류 제외) */
+const isOrderedStep = (s: ApprovalStep) => s.stepType === "APPROVAL" || s.stepType === "AGREEMENT";
+/** 처리 기한 표시 (서버 판정값). 정상·없음은 표시하지 않는다 */
+const DELAY_BADGE: Partial<Record<ApprovalDocument["delay"], [string, string]>> = {
+  AT_RISK: ["기한 임박", "badge-amber"], OVERDUE: ["기한 초과", "badge-red"],
+};
+const RECEIPT_STATUS: Record<string, string> = { WAITING: "결재 대기", RECEIVED: "미접수", ASSIGNED: "접수(처리 중)", DONE: "처리 완료", CANCELLED: "취소" };
 const DOC_STATUS: Record<ApprovalDocument["status"], [string, string]> = {
   DRAFT: ["임시 저장", "badge-slate"], IN_PROGRESS: ["진행중", "badge-amber"], APPROVED: ["완료", "badge-green"], REJECTED: ["반려", "badge-red"],
 };
@@ -37,16 +47,19 @@ const STAMP: Partial<Record<ApprovalStep["decisionStatus"], string>> = {
   APPROVED: "승인", ARBITRARY_APPROVED: "전결", DELEGATED: "대결", REJECTED: "반려", AGREED: "합의", DISAGREED: "반대",
 };
 
-const STEP_TYPE_LABEL: Record<string, string> = { APPROVAL: "결재", AGREEMENT: "합의", REFERENCE: "참조", VIEWER: "열람" };
+const STEP_TYPE_LABEL: Record<string, string> = {
+  APPROVAL: "결재", AGREEMENT: "합의", POST_APPROVAL: "후결", REFERENCE: "참조", VIEWER: "열람", DEPT_REFERENCE: "부서참조",
+};
 
 const STATUS_LABEL: Record<string, string> = {
   PENDING: "대기", APPROVED: "승인", REJECTED: "반려", DELEGATED: "대결", ARBITRARY_APPROVED: "전결",
   AGREED: "합의", DISAGREED: "반대", UNREAD: "안 읽음", READ: "읽음",
+  WAITING: "결재 완료 후", POST_APPROVED: "후결 확인", SKIPPED: "건너뜀",
 };
 
 const statusBadge = (s: ApprovalStep["decisionStatus"]) =>
-  ["APPROVED", "ARBITRARY_APPROVED", "AGREED", "DELEGATED", "READ"].includes(s) ? "badge-green"
-    : ["REJECTED", "DISAGREED"].includes(s) ? "badge-red" : "badge-amber";
+  ["APPROVED", "ARBITRARY_APPROVED", "AGREED", "DELEGATED", "READ", "POST_APPROVED"].includes(s) ? "badge-green"
+    : ["REJECTED", "DISAGREED"].includes(s) ? "badge-red" : ["SKIPPED", "WAITING"].includes(s) ? "badge-slate" : "badge-amber";
 
 /** [전자결재 모듈] — 문서함 · 기안(합의·참조 지정) · 결재/합의 처리 · 전자서명 · ABAC PDF 출력 */
 export const ApprovalPage: React.FC = () => {
@@ -56,10 +69,11 @@ export const ApprovalPage: React.FC = () => {
     uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment,
     approvalCounts, loadApprovalBox, loadOrg, loadDefaultLine, markReferenceRead,
     loadApprovalComments, addApprovalComment, deleteApprovalComment,
+    withdrawDocument, redraftDocument, assignReceipt, completeReceipt,
     signatureDataUrl, setSignatureDataUrl, formatUtcToLocal,
   } = useGroupware();
 
-  const [subTab, setSubTab] = useState<"inbox" | "draft" | "sign">("inbox");
+  const [subTab, setSubTab] = useState<"inbox" | "draft" | "sign" | "agency">("inbox");
   const [box, setBox] = useState<ApprovalBox>("TODO");
   const [boxDocs, setBoxDocs] = useState<ApprovalDocument[]>([]);
   const [selectedDocId, setSelectedDocId] = useState<number | null>(null);
@@ -70,7 +84,9 @@ export const ApprovalPage: React.FC = () => {
   const [sort, setSort] = useState<{ col: SortCol; desc: boolean }>({ col: "created", desc: true });
   const [pageSize, setPageSize] = useState(20);
   const [page, setPage] = useState(0);
-  const [sideTab, setSideTab] = useState<"line" | "ref" | "info">("line");
+  const [sideTab, setSideTab] = useState<"line" | "ref" | "info" | "history">("line");
+  /** 공문 접수 때 고른 담당자 (수신 행별) */
+  const [assignee, setAssignee] = useState<Record<number, string>>({});
   const [decisionComment, setDecisionComment] = useState("");
   const [decisionError, setDecisionError] = useState("");
   const decisionInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -90,7 +106,7 @@ export const ApprovalPage: React.FC = () => {
   const [draftContent, setDraftContent] = useState("");
   const [draftSec, setDraftSec] = useState<SecurityLevel>("INTERNAL");
   const [org, setOrg] = useState<OrgTree | null>(null);
-  const EMPTY_LINE: ApprovalLineValue = { line: [], agreementMode: "SEQUENTIAL", referenceIds: [], viewerIds: [] };
+  const EMPTY_LINE: ApprovalLineValue = { line: [], agreementMode: "SEQUENTIAL", referenceIds: [], viewerIds: [], deptReferenceIds: [], receiverDeptIds: [] };
   const [lineValue, setLineValue] = useState<ApprovalLineValue>(EMPTY_LINE);
   /** 지금 결재선이 어느 양식의 기본값에서 왔는지 (다른 양식을 고르면 그 양식 기본값으로 바꾼다) */
   const [lineFormId, setLineFormId] = useState<number | null>(null);
@@ -115,8 +131,9 @@ export const ApprovalPage: React.FC = () => {
 
   useEffect(() => { if (subTab === "inbox") void reloadBox(box); }, [subTab, box, activeCompany, approvalCounts, reloadBox]);
 
+  // 조직도: 기안 결재선 표시와 공문 접수 담당자 선택에 쓴다
   useEffect(() => {
-    if (subTab !== "draft") return;
+    if (subTab !== "draft" && subTab !== "inbox") return;
     loadOrg().then(setOrg).catch(() => setOrg(null));
   }, [subTab, activeCompany, loadOrg]);
 
@@ -129,10 +146,17 @@ export const ApprovalPage: React.FC = () => {
   }, [subTab, selectedFormId, lineFormId, loadDefaultLine]);
 
   const selectedDoc = boxDocs.find((d) => d.docId === selectedDocId) ?? null;
-  const orderedSteps = selectedDoc?.steps.filter((s) => s.stepType !== "REFERENCE" && s.stepType !== "VIEWER") ?? [];
-  const referenceSteps = selectedDoc?.steps.filter((s) => s.stepType === "REFERENCE" || s.stepType === "VIEWER") ?? [];
+  const orderedSteps = selectedDoc?.steps.filter(isOrderedStep) ?? [];
+  const postSteps = selectedDoc?.steps.filter((s) => s.stepType === "POST_APPROVAL") ?? [];
+  const referenceSteps = selectedDoc?.steps.filter(isRefStep) ?? [];
   const currentStep = orderedSteps.find((s) => s.stepOrder === selectedDoc?.currentStepOrder);
-  const myUnreadReference = referenceSteps.find((s) => s.approverId === userId && s.decisionStatus === "UNREAD");
+  /** 내 참조 행: 개인 참조·열람, 또는 내 부서가 지정된 부서 참조 */
+  const isMyRef = (s: ApprovalStep) => isRefStep(s)
+    && (s.approverId === userId || (s.stepType === "DEPT_REFERENCE" && !!currentUser?.deptId && s.targetDeptId === currentUser.deptId));
+  const myUnreadReference = referenceSteps.find((s) => isMyRef(s) && s.decisionStatus === "UNREAD");
+  // 후결 차례: 완료 문서의 대기 후결 (본인 또는 대결자 여부는 서버가 판정)
+  const pendingPost = selectedDoc?.status === "APPROVED" ? postSteps.find((s) => s.decisionStatus === "PENDING") : undefined;
+  const isMine = !!selectedDoc && selectedDoc.drafterId === userId;
   const isTempBox = box === "TEMP";
 
   // 참조자가 문서를 열면 읽음 처리
@@ -203,6 +227,10 @@ export const ApprovalPage: React.FC = () => {
       agreementMode: lineValue.agreementMode,
       referenceUserIds: lineValue.referenceIds,
       viewerUserIds: lineValue.viewerIds,
+      deptReferenceIds: lineValue.deptReferenceIds,
+      // 수신처가 있으면 공문으로 상신한다
+      docKind: (lineValue.receiverDeptIds.length > 0 ? "OUTBOUND" : "INTERNAL") as "INTERNAL" | "OUTBOUND",
+      receiverDeptIds: lineValue.receiverDeptIds,
       saveAsDraft,
     };
     const send = (r: typeof req) => (editingDocId == null ? draftDocument(r) : updateDraft(editingDocId, r));
@@ -252,12 +280,34 @@ export const ApprovalPage: React.FC = () => {
       agreementMode: d.draftLine?.agreementMode ?? "SEQUENTIAL",
       referenceIds: d.draftLine?.referenceUserIds ?? [],
       viewerIds: d.draftLine?.viewerUserIds ?? [],
+      deptReferenceIds: d.draftLine?.deptReferenceIds ?? [],
+      receiverDeptIds: d.draftLine?.receiverDeptIds ?? [],
     });
     setLineFormId(d.draftLine?.line ? d.formId : null);
     setEditingDocId(d.docId);
     setExistingFiles(d.attachments);
     setPendingFiles([]);
     setSubTab("draft");
+  };
+
+  /** 회수: 첫 결재자가 처리하기 전이면 임시 저장함으로 돌아온다 (가능 여부는 서버가 판정, 409) */
+  const withdraw = async (d: ApprovalDocument) => {
+    if (!confirm(`"${d.title}" 문서를 회수하시겠습니까? 임시 저장함으로 돌아갑니다.`)) return;
+    if (await withdrawDocument(d.docId)) { setSelectedDocId(null); setBox("TEMP"); }
+  };
+
+  /** 재기안: 완료·반려 문서를 복사한 새 임시 저장 문서를 바로 이어서 작성한다 */
+  const redraft = async (d: ApprovalDocument) => {
+    const newId = await redraftDocument(d.docId);
+    if (newId == null) return;
+    const copy = (await loadApprovalBox("TEMP")).find((x) => x.docId === newId);
+    setSelectedDocId(null);
+    if (copy) continueDraft(copy); else setBox("TEMP");
+  };
+
+  const assign = async (receiptId: number) => {
+    const who = assignee[receiptId] || userId;
+    await assignReceipt(receiptId, who);
   };
 
   const removeDraft = async (d: ApprovalDocument) => {
@@ -340,7 +390,8 @@ export const ApprovalPage: React.FC = () => {
     key === "TODO" ? approvalCounts.todo
       : key === "UPCOMING" ? approvalCounts.upcoming
       : key === "REFERENCE" ? approvalCounts.referenceUnread
-      : key === "TEMP" ? approvalCounts.temp : 0;
+      : key === "TEMP" ? approvalCounts.temp
+      : key === "RECEIVED" ? approvalCounts.received : 0;
 
 
   const navCount = (it: NavItem) =>
@@ -352,7 +403,7 @@ export const ApprovalPage: React.FC = () => {
   const isActive = (it: NavItem) => subTab === "inbox" && box === it.box && (it.box !== "REFERENCE" || !!it.unread === unreadOnly);
   const navLabel = NAV.flatMap((g) => g.items).find(isActive)?.label ?? "";
 
-  const myRefStep = (d: ApprovalDocument) => d.steps.find((s) => s.approverId === userId && isRefStep(s));
+  const myRefStep = (d: ApprovalDocument) => d.steps.find(isMyRef);
   const doneAt = (d: ApprovalDocument) => d.completedAtUtc ?? "";
   const day = (utc: string) => (utc ? formatUtcToLocal(utc).slice(0, 12).replace(/\. /g, "-") : "");
   const sortKey: Record<SortCol, (d: ApprovalDocument) => string> = {
@@ -394,6 +445,7 @@ export const ApprovalPage: React.FC = () => {
         <div className="appr-nav-section">
           <div className="appr-nav-group">설정</div>
           <button type="button" className={`appr-nav-item ${subTab === "sign" ? "active" : ""}`} onClick={() => setSubTab("sign")}>전자서명 관리</button>
+          <button type="button" className={`appr-nav-item ${subTab === "agency" ? "active" : ""}`} onClick={() => setSubTab("agency")}>부재·대결 설정</button>
         </div>
       </nav>
 
@@ -445,7 +497,11 @@ export const ApprovalPage: React.FC = () => {
                       <td>{d.attachments.length > 0 ? `📎 ${d.attachments.length}` : ""}</td>
                       <td>{d.drafterName}</td>
                       <td>{d.docNo ?? "-"}</td>
-                      <td><span className={`badge ${DOC_STATUS[d.status][1]}`}>{DOC_STATUS[d.status][0]}</span></td>
+                      <td>
+                        <span className={`badge ${DOC_STATUS[d.status]?.[1] ?? "badge-slate"}`}>{DOC_STATUS[d.status]?.[0] ?? d.status}</span>
+                        {DELAY_BADGE[d.delay] && <span className={`badge ${DELAY_BADGE[d.delay]![1]}`} style={{ marginLeft: 4 }}>{DELAY_BADGE[d.delay]![0]}</span>}
+                        {d.docKind === "OUTBOUND" && <span className="badge badge-slate" style={{ marginLeft: 4 }}>공문</span>}
+                      </td>
                     </tr>
                   );
                 })}
@@ -481,7 +537,15 @@ export const ApprovalPage: React.FC = () => {
                       <button type="button" className="btn btn-sm btn-danger" onClick={() => void removeDraft(selectedDoc)}>삭제</button>
                     </>
                   ) : !selectedDoc.masked && (
-                    <button type="button" className="btn btn-sm" onClick={handlePdfExport}>PDF 출력</button>
+                    <>
+                      {isMine && selectedDoc.status === "IN_PROGRESS" && (
+                        <button type="button" className="btn btn-sm btn-warning" onClick={() => void withdraw(selectedDoc)}>회수</button>
+                      )}
+                      {isMine && (selectedDoc.status === "APPROVED" || selectedDoc.status === "REJECTED") && (
+                        <button type="button" className="btn btn-sm" onClick={() => void redraft(selectedDoc)}>재기안</button>
+                      )}
+                      <button type="button" className="btn btn-sm" onClick={handlePdfExport}>PDF 출력</button>
+                    </>
                   )}
                   <button type="button" className="btn btn-sm" onClick={() => setSelectedDocId(null)}>☰ 목록</button>
                 </div>
@@ -588,6 +652,59 @@ export const ApprovalPage: React.FC = () => {
                     </div>
                   )}
 
+                  {/* 후결: 최종 승인 뒤 확인만 (반려·전결 없음). 본인·대결자 여부는 서버가 판정 */}
+                  {pendingPost && box === "TODO" && (
+                    <div style={{ borderTop: "1px solid #e2e8f0", paddingTop: 14, marginTop: 14 }}>
+                      <div className="field">
+                        <label htmlFor="post-comment">후결 의견 <small>(결재가 끝난 문서를 확인합니다)</small></label>
+                        <textarea id="post-comment" rows={2} value={decisionComment} onChange={(e) => setDecisionComment(e.target.value)} />
+                      </div>
+                      <div style={{ display: "flex", gap: 8 }}>
+                        <button className="btn btn-success" onClick={() => void decide(pendingPost.approverId === userId ? "APPROVE" : "DELEGATE")}>
+                          {pendingPost.approverId === userId ? "후결 확인" : "대결 후결 확인"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* 공문 수신: 수신 부서원만 접수(담당자 지정)하고 담당자만 처리 완료 (서버가 부서·재직 여부 재검증) */}
+                  {selectedDoc.docKind === "OUTBOUND" && selectedDoc.receipts.length > 0 && (
+                    <section className="appr-receipts" aria-label="공문 수신처">
+                      <h4>공문 수신처</h4>
+                      <table className="table">
+                        <thead><tr><th>수신 부서</th><th>상태</th><th>담당자</th><th /></tr></thead>
+                        <tbody>
+                          {selectedDoc.receipts.map((r) => {
+                            const mine = !!currentUser?.deptId && r.receiverDeptId === currentUser.deptId;
+                            const members = (org?.members ?? []).filter((m) => m.deptId === r.receiverDeptId);
+                            return (
+                              <tr key={r.receiptId}>
+                                <td>{r.receiverDeptName}</td>
+                                <td>{RECEIPT_STATUS[r.status] ?? r.status}</td>
+                                <td>{r.assigneeName ?? r.assigneeUserId ?? "-"}</td>
+                                <td style={{ whiteSpace: "nowrap" }}>
+                                  {mine && (r.status === "RECEIVED" || r.status === "ASSIGNED") && (
+                                    <>
+                                      <select aria-label="담당자" value={assignee[r.receiptId] ?? userId}
+                                        onChange={(e) => setAssignee((a) => ({ ...a, [r.receiptId]: e.target.value }))}>
+                                        <option value={userId}>나</option>
+                                        {members.filter((m) => m.userId !== userId).map((m) => <option key={m.userId} value={m.userId}>{m.fullName} {m.positionTitle}</option>)}
+                                      </select>{" "}
+                                      <button type="button" className="btn btn-sm btn-primary" onClick={() => void assign(r.receiptId)}>{r.status === "RECEIVED" ? "접수" : "담당자 변경"}</button>
+                                    </>
+                                  )}
+                                  {mine && r.status === "ASSIGNED" && r.assigneeUserId === userId && (
+                                    <button type="button" className="btn btn-sm btn-success" style={{ marginLeft: 4 }} onClick={() => void completeReceipt(r.receiptId)}>처리 완료</button>
+                                  )}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                        </tbody>
+                      </table>
+                    </section>
+                  )}
+
                   {commentsOn && (
                     <section className="appr-comments" aria-label="댓글">
                       <h4>댓글 {comments.length}</h4>
@@ -619,8 +736,13 @@ export const ApprovalPage: React.FC = () => {
                       <button type="button" className={`tab-btn ${sideTab === "line" ? "active" : ""}`} onClick={() => setSideTab("line")}>결재선</button>
                       <button type="button" className={`tab-btn ${sideTab === "ref" ? "active" : ""}`} onClick={() => setSideTab("ref")}>참조/열람 {referenceSteps.length}</button>
                       <button type="button" className={`tab-btn ${sideTab === "info" ? "active" : ""}`} onClick={() => setSideTab("info")}>문서정보</button>
+                      {selectedDoc.status !== "DRAFT" && (
+                        <button type="button" className={`tab-btn ${sideTab === "history" ? "active" : ""}`} onClick={() => setSideTab("history")}>이력</button>
+                      )}
                     </div>
-                    {sideTab === "ref" ? (
+                    {sideTab === "history" ? (
+                      <DocumentHistoryTab docId={selectedDoc.docId} />
+                    ) : sideTab === "ref" ? (
                       referenceSteps.length === 0 ? <p className="appr-side-empty">참조·열람자가 없습니다.</p> : (
                         <ol className="appr-side-line">
                           {referenceSteps.map((x) => (
@@ -655,7 +777,20 @@ export const ApprovalPage: React.FC = () => {
                               {x.decidedAtUtc && ` | ${formatUtcToLocal(x.decidedAtUtc)}`}
                             </small>
                             {x.actedBy && <small>대결: {x.actedBy}</small>}
+                            {x.decisionStatus === "PENDING" && x.dueAtUtc && <small>처리 기한 {formatUtcToLocal(x.dueAtUtc)}</small>}
                             {x.comment && x.decisionStatus !== "REJECTED" && <q>{x.comment}</q>}
+                          </li>
+                        ))}
+                        {postSteps.map((x) => (
+                          <li key={`post-${x.approverId}`}>
+                            <strong>{x.approverName} {x.approverTitle}</strong>
+                            {x.approverDept && <small>{x.approverDept}</small>}
+                            <small>
+                              후결 <span className={`badge ${statusBadge(x.decisionStatus)}`}>{STATUS_LABEL[x.decisionStatus] ?? x.decisionStatus}</span>
+                              {x.decidedAtUtc && ` | ${formatUtcToLocal(x.decidedAtUtc)}`}
+                            </small>
+                            {x.actedBy && <small>대결: {x.actedBy}</small>}
+                            {x.comment && <q>{x.comment}</q>}
                           </li>
                         ))}
                       </ol>
@@ -665,9 +800,17 @@ export const ApprovalPage: React.FC = () => {
                         <dt>결재양식</dt><dd>{selectedDoc.formName}</dd>
                         <dt>보안등급</dt><dd>{selectedDoc.securityLevel}</dd>
                         <dt>긴급</dt><dd>{selectedDoc.urgent ? "예" : "아니오"}</dd>
-                        <dt>상태</dt><dd>{DOC_STATUS[selectedDoc.status][0]}</dd>
+                        <dt>상태</dt><dd>{DOC_STATUS[selectedDoc.status]?.[0] ?? selectedDoc.status}</dd>
+                        <dt>문서 종류</dt><dd>{selectedDoc.docKind === "OUTBOUND" ? "공문" : "일반"}</dd>
                         <dt>기안일</dt><dd>{formatUtcToLocal(selectedDoc.createdAtUtc)}</dd>
                         <dt>완료일</dt><dd>{selectedDoc.completedAtUtc ? formatUtcToLocal(selectedDoc.completedAtUtc) : "-"}</dd>
+                        <dt>처리 기한</dt>
+                        <dd>
+                          {selectedDoc.dueAtUtc ? formatUtcToLocal(selectedDoc.dueAtUtc) : "-"}
+                          {DELAY_BADGE[selectedDoc.delay] && <span className={`badge ${DELAY_BADGE[selectedDoc.delay]![1]}`} style={{ marginLeft: 4 }}>{DELAY_BADGE[selectedDoc.delay]![0]}</span>}
+                        </dd>
+                        <dt>현 상태 경과</dt><dd>{selectedDoc.dwellHours != null ? `${selectedDoc.dwellHours}시간` : "-"}</dd>
+                        {selectedDoc.originDocId != null && <><dt>원문서</dt><dd>재기안 (원문서 #{selectedDoc.originDocId})</dd></>}
                       </dl>
                     )}
                   </aside>
@@ -749,7 +892,9 @@ export const ApprovalPage: React.FC = () => {
               </div>
               <div><b>참조자:</b> {lineValue.referenceIds.map((id) => memberLabel(org, id)).join(", ") || "없음"}</div>
               <div><b>열람자:</b> {lineValue.viewerIds.map((id) => memberLabel(org, id)).join(", ") || "없음"}</div>
-              <button type="button" className="btn btn-sm" style={{ marginTop: 6 }} onClick={() => setLineDialogOpen(true)}>결재선·참조·열람 지정</button>
+              <div><b>부서 참조:</b> {lineValue.deptReferenceIds.map((id) => deptName(org, id)).join(", ") || "없음"}</div>
+              <div><b>공문 수신처:</b> {lineValue.receiverDeptIds.map((id) => deptName(org, id)).join(", ") || "없음 (일반 문서)"}</div>
+              <button type="button" className="btn btn-sm" style={{ marginTop: 6 }} onClick={() => setLineDialogOpen(true)}>결재선·참조·열람·수신처 지정</button>
             </div>
           </div>
           {lineDialogOpen && selectedFormId != null && (
@@ -757,12 +902,13 @@ export const ApprovalPage: React.FC = () => {
               org={org}
               formId={selectedFormId}
               value={lineValue}
+              allowTrailingAgreement={selectedForm?.allowTrailingAgreement}
               onApply={(v) => { setLineValue(v); setLineDialogOpen(false); }}
               onClose={() => setLineDialogOpen(false)}
             />
           )}
           <p style={{ fontSize: 12, color: "#64748b" }}>
-            결재선은 양식 기본값에서 시작하며 자유롭게 바꿀 수 있습니다. 상신할 때 서버가 재직 여부와 순서 규칙(마지막은 결재)을 다시 확인합니다.
+            결재선은 양식 기본값에서 시작하며 자유롭게 바꿀 수 있습니다. 상신할 때 서버가 재직 여부와 순서 규칙(마지막은 결재, 후결은 맨 끝)을 다시 확인합니다.
           </p>
           <div style={{ display: "flex", gap: 8 }}>
             <button type="button" className="btn" onClick={() => void saveDraftForm(true)}>임시 저장</button>
@@ -809,6 +955,8 @@ export const ApprovalPage: React.FC = () => {
           </div>
         </div>
       )}
+
+      {subTab === "agency" && <AgencySettings />}
 
       {subTab === "sign" && (
         <div className="card" style={{ maxWidth: 520 }}>

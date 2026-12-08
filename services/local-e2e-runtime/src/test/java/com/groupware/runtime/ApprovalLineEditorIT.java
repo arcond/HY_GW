@@ -560,4 +560,93 @@ class ApprovalLineEditorIT {
         assertThat(step.get("decision_status").asText()).isEqualTo("REJECTED");
         assertThat(step.get("comment").asText()).isEqualTo("일정 조정 필요");
     }
+
+    // ---------------------------------------------------------------- 13~16. S01 결재 코어 확장
+
+    private static RequestPostProcessor g1() { return user("kr.g1", "EMPLOYEE"); }
+
+    /** staff.kr 의 휴가신청서(LEAVE_FORM) 상신 본문. line 이 null 이면 양식 기본 결재선 */
+    private Map<String, Object> leaveFormBody(List<Map<String, String>> line) throws Exception {
+        Map<String, Object> body = new LinkedHashMap<>();
+        body.put("formId", formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_FORM"));
+        body.put("title", "휴가 S01");
+        body.put("fields", Map.of("leaveType", "연차", "period", Map.of("from", "2026-12-04", "to", "2026-12-04"), "reason", "개인"));
+        if (line != null) body.put("line", line);
+        return body;
+    }
+
+    @Test @Order(13)
+    void 휴가신청서_기본결재선은_총무팀_매핑으로_부서장_결재_뒤_합의한다() throws Exception {
+        // 총무팀(합성) 부서와 부서장 kr.g1 (겸직, 주 소속 아님)
+        try (Connection c = ownerConnection(); Statement st = c.createStatement()) {
+            st.executeUpdate("INSERT INTO erp_departments (dept_id, company_code, dept_name) VALUES ('DEPT-KR-GA', 'KR', '총무팀') ON CONFLICT DO NOTHING");
+            st.executeUpdate("INSERT INTO user_dept_assignments (user_id, company_code, dept_id, position_role, is_primary, valid_from_utc) " +
+                "VALUES ('kr.g1', 'KR', 'DEPT-KR-GA', 'DEPT_HEAD', FALSE, NOW() - INTERVAL '1 day') ON CONFLICT DO NOTHING");
+        }
+        // 매핑 전에는 총무팀 역할을 풀 수 없어 상신 불가 (fail-closed)
+        json(postJson("/approvals/documents", leaveFormBody(null)).with(staffKr()), 422);
+
+        json(putJson("/admin/approval-role-depts", Map.of("roleCode", "GA_TEAM", "deptId", "DEPT-KR-GA")).with(adminKr()), 200);
+        long docId = json(postJson("/approvals/documents", leaveFormBody(null)).with(staffKr()), 200).get("docId").asLong();
+        JsonNode doc = myDoc(docId);
+        JsonNode steps = doc.get("steps");
+        assertThat(steps).hasSize(2);
+        assertThat(steps.get(0).get("approver_user_id").asText()).isEqualTo("admin.kr");
+        assertThat(steps.get(0).get("step_type").asText()).isEqualTo("APPROVAL");
+        assertThat(steps.get(1).get("approver_user_id").asText()).isEqualTo("kr.g1");
+        assertThat(steps.get(1).get("step_type").asText()).isEqualTo("AGREEMENT");
+        // 처리 기한: 1단계 12시간 SLA → 문서·단계 due_at, 방금 상신이므로 정상
+        assertThat(doc.get("due_at").isNull()).isFalse();
+        assertThat(steps.get(0).get("due_at").isNull()).isFalse();
+        assertThat(doc.get("delay").asText()).isEqualTo("ON_TRACK");
+
+        // 합의가 남아 있으므로 부서장 전결 불가, 결재 → 합의 순서로 완료
+        decide(docId, "ARBITRARY", adminKr(), 403);
+        decide(docId, "APPROVE", g1(), 403);
+        assertThat(decide(docId, "APPROVE", adminKr(), 200).get("status").asText()).isEqualTo("IN_PROGRESS");
+        assertThat(decide(docId, "APPROVE", g1(), 200).get("status").asText()).isEqualTo("APPROVED");
+        assertThat(myDoc(docId).get("delay").asText()).isEqualTo("NONE");
+
+        // 재기안: 원문서를 가리키고 양식 항목 정의(fieldDefs) 스냅샷을 유지
+        long redraft = json(postJson("/approvals/documents/" + docId + "/redraft", Map.of()).with(staffKr()), 200).get("docId").asLong();
+        JsonNode draft = findDoc(box("TEMP", staffKr()), redraft);
+        assertThat(draft.get("origin_doc_id").asLong()).isEqualTo(docId);
+        JsonNode payload = om.readTree(draft.get("payload_json").asText());
+        assertThat(payload.get("fieldDefs").isArray()).isTrue();
+        assertThat(payload.at("/fields/leaveType").asText()).isEqualTo("연차");
+    }
+
+    @Test @Order(14)
+    void 결재_뒤_합의는_허용된_양식에서만_편집_결재선으로_쓸_수_있다() throws Exception {
+        List<Map<String, String>> trailing = List.of(e("APPROVAL", "admin.kr"), e("AGREEMENT", "kr.a1"));
+        json(postJson("/approvals/documents", leaveFormBody(trailing)).with(staffKr()), 200);
+        assertThat(submitStatus(Map.of("line", trailing))).isEqualTo(400); // LEAVE_REQ
+    }
+
+    @Test @Order(15)
+    void 후결은_완료_뒤_확인만_하고_문서_상태를_바꾸지_않는다() throws Exception {
+        // 후결은 맨 끝에만, 최대 3명
+        assertThat(submitStatus(Map.of("line", List.of(e("POST_APPROVAL", "kr.a1"), e("APPROVAL", "admin.kr"))))).isEqualTo(400);
+        assertThat(submitStatus(Map.of("line", List.of(e("APPROVAL", "admin.kr"), e("POST_APPROVAL", "kr.a1"),
+            e("POST_APPROVAL", "kr.a2"), e("POST_APPROVAL", "kr.g1"), e("POST_APPROVAL", "ceo.kr"))))).isEqualTo(400);
+
+        long docId = submit(List.of(e("APPROVAL", "admin.kr"), e("POST_APPROVAL", "kr.a1")), null);
+        assertThat(contains(box("TODO", a1()), docId)).isFalse();
+
+        assertThat(decide(docId, "APPROVE", adminKr(), 200).get("status").asText()).isEqualTo("APPROVED");
+        assertThat(contains(box("TODO", a1()), docId)).isTrue();
+        decide(docId, "REJECT", a1(), 400);
+        decide(docId, "APPROVE", a2(), 409);
+        assertThat(decide(docId, "APPROVE", a1(), 200).get("stepStatus").asText()).isEqualTo("POST_APPROVED");
+
+        assertThat(myDoc(docId).get("status").asText()).isEqualTo("APPROVED");
+        assertThat(contains(box("TODO", a1()), docId)).isFalse();
+    }
+
+    @Test @Order(16)
+    void 전결하면_남은_결재와_합의는_건너뜀으로_닫힌다() throws Exception {
+        long docId = submit(List.of(e("APPROVAL", "admin.kr"), e("APPROVAL", "kr.a1")), null);
+        assertThat(decide(docId, "ARBITRARY", adminKr(), 200).get("status").asText()).isEqualTo("APPROVED");
+        assertThat(myDoc(docId).get("steps").get(1).get("decision_status").asText()).isEqualTo("SKIPPED");
+    }
 }
