@@ -44,7 +44,7 @@ public class ApprovalLineResolver {
     static final int MAX_CUSTOM_STEPS = MAX_STEPS + MAX_AGREEMENTS;
     static final String USER_ID_PATTERN = "^[A-Za-z0-9._@-]{1,64}$";
     private static final String ROLE_PATTERN = "^[A-Z_]{2,50}$";
-    private static final String VALID_ASSIGNMENT =
+    static final String VALID_ASSIGNMENT =
         "a.valid_from_utc <= NOW() AND (a.valid_to_utc IS NULL OR a.valid_to_utc > NOW())";
 
     private final JdbcTemplate jdbc;
@@ -491,6 +491,15 @@ public class ApprovalLineResolver {
             deptId = parents.isEmpty() ? null : parents.get(0);
         }
         return Optional.empty();
+    }
+
+    /**
+     * 양식 필드 권한(permissions.role)의 역할 판정용: 문서 기준으로 그 역할을 맡는 사람 (resolve 와 같은 규칙).
+     * 부서 매핑 역할은 매핑 부서의 부서장, 그 외는 기안 부서 계층(법인장은 법인 전체). 못 찾으면 비어 있다.
+     */
+    Optional<String> approverForRole(String company, String drafter, String drafterDeptId, String role) {
+        Optional<String> dept = mappedDept(company, role);
+        return dept.isPresent() ? deptHead(company, dept.get()) : findApprover(company, drafter, drafterDeptId, role);
     }
 
     /** 법인별 역할 → 부서 매핑 (approval_role_depts, 관리자가 지정). 활성 부서만 */

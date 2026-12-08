@@ -1256,6 +1256,116 @@ class SecurityRegressionIT {
         }
     }
 
+    // ---------------------------------------------------------------- S02 양식 버전·조회 항목
+
+    @Test @Order(62)
+    void 양식_버전은_다른_법인에서_못_보고_ALL_양식_버전은_SYSTEM_ADMIN만_쓰며_게시본은_DB가_잠근다() throws Exception {
+        long capexId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "CAPEX_APPROVAL"); // KR 양식
+        long leaveReqId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ"); // ALL 양식
+        RequestPostProcessor hrKr = user("staff.kr", "EMPLOYEE", "HR_ADMIN_KR");
+        RequestPostProcessor hrVn = user("staff.vn", "EMPLOYEE", "HR_ADMIN_VN");
+
+        // 마이그레이션: 기존 양식은 version 1 게시본을 가진다
+        assertThat(json(get("/bff/v1/admin/approval-forms/" + capexId + "/versions").with(hrKr), 200).get(0).get("version_no").asInt()).isEqualTo(1);
+        // 다른 법인 관리자는 존재도 알 수 없다
+        json(get("/bff/v1/admin/approval-forms/" + capexId + "/versions").with(hrVn), 404);
+        json(postJson("/admin/approval-forms/" + capexId + "/versions", Map.of()).with(hrVn), 404);
+        // 전사(ALL) 양식 버전 쓰기는 SYSTEM_ADMIN 만
+        json(postJson("/admin/approval-forms/" + leaveReqId + "/versions", Map.of()).with(hrKr), 403);
+        long draftVersion = json(postJson("/admin/approval-forms/" + leaveReqId + "/versions", Map.of()).with(adminKr()), 200).get("versionId").asLong();
+        json(postJson("/admin/approval-forms/" + leaveReqId + "/versions/" + draftVersion + "/publish", Map.of()).with(hrKr), 403);
+
+        try (Connection c = appConnection()) {
+            c.setAutoCommit(false);
+            try (Statement st = c.createStatement()) {
+                // VN 세션에서는 KR 버전이 안 보여 바뀌지 않는다
+                st.execute("SELECT set_config('app.current_company_code', 'VN', true)");
+                assertThat(st.executeUpdate("UPDATE approval_form_versions SET status = 'RETIRED' WHERE form_id = " + capexId)).isZero();
+            }
+            c.rollback();
+            try (Statement st = c.createStatement()) {
+                // 전역 쓰기 표시 없이 ALL 양식 버전을 만들 수 없다 (RLS WITH CHECK)
+                st.execute("SELECT set_config('app.current_company_code', 'KR', true)");
+                assertThatThrownBy(() -> st.executeUpdate("INSERT INTO approval_form_versions (form_id, version_no, schema_json, created_by) " +
+                    "VALUES (" + leaveReqId + ", 99, '{}'::jsonb, 'x')")).isInstanceOf(SQLException.class);
+            }
+            c.rollback();
+            try (Statement st = c.createStatement()) {
+                // 게시된 버전의 정의는 바꿀 수 없다 (트리거)
+                st.execute("SELECT set_config('app.current_company_code', 'KR', true)");
+                assertThatThrownBy(() -> st.executeUpdate("UPDATE approval_form_versions SET schema_json = '{\"fields\":[]}'::jsonb " +
+                    "WHERE form_id = " + capexId + " AND status = 'PUBLISHED'")).isInstanceOf(SQLException.class);
+            }
+            c.rollback();
+            try (Statement st = c.createStatement()) {
+                // 버전 행은 지울 수 없다 (권한 없음)
+                st.execute("SELECT set_config('app.current_company_code', 'KR', true)");
+                assertThatThrownBy(() -> st.executeUpdate("DELETE FROM approval_form_versions WHERE form_id = " + capexId)).isInstanceOf(SQLException.class);
+            }
+            c.rollback();
+        }
+    }
+
+    /** 조회·사람·첨부 항목이 있는 KR 양식 (관리자 생성) */
+    private long s02RefForm() throws Exception {
+        JsonNode forms = json(get("/bff/v1/approvals/forms").with(staffKr()), 200);
+        for (JsonNode f : forms) if ("KR_S02_REFS".equals(f.get("form_code").asText())) return f.get("form_id").asLong();
+        return json(postJson("/admin/approval-forms", Map.of("formCode", "KR_S02_REFS", "formName", "S02 조회 양식", "schema", Map.of("fields", List.of(
+            Map.of("key", "related", "label", "관련 문서", "type", "app_lookup", "lookup", Map.of("source", "approval_document")),
+            Map.of("key", "owner", "label", "담당자", "type", "user"),
+            Map.of("key", "evidence", "label", "증빙", "type", "file", "file", Map.of("maxFiles", 1)))))).with(adminKr()), 200).get("formId").asLong();
+    }
+
+    private int saveRefs(Long draftId, Map<String, Object> fields) throws Exception {
+        Map<String, Object> body = Map.of("formId", s02RefForm(), "title", "s02-refs", "saveAsDraft", true, "fields", fields);
+        MockHttpServletRequestBuilder req = draftId == null ? postJson("/approvals/documents", body) : putJson("/approvals/documents/" + draftId, body);
+        return mvc.perform(req.with(staffKr())).andReturn().getResponse().getStatus();
+    }
+
+    @Test @Order(63)
+    void 조회_항목은_볼_수_있는_같은_법인_대상만_주고_저장_값도_서버가_다시_확인한다() throws Exception {
+        long mine = leaveDraft("s02-lookup-mine", "INTERNAL");
+        submitDraft(mine, "s02-lookup-mine", "INTERNAL");
+        long secret = leaveDraft("s02-lookup-secret", "CONFIDENTIAL");
+        submitDraft(secret, "s02-lookup-secret", "CONFIDENTIAL");
+        long ceoLeave = formId(json(get("/bff/v1/approvals/forms").with(ceoKr()), 200), "LEAVE_REQ");
+        long ceoDoc = json(postJson("/approvals/documents", Map.of("formId", ceoLeave, "title", "s02-lookup-ceo",
+            "line", List.of(Map.of("type", "APPROVAL", "userId", "admin.kr")))).with(ceoKr()), 200).get("docId").asLong();
+
+        String found = json(get("/bff/v1/approvals/lookup").param("source", "approval_document").param("q", "s02-lookup").with(staffKr()), 200).toString();
+        assertThat(found).contains("\"" + mine + "\"").doesNotContain("\"" + ceoDoc + "\"").doesNotContain("\"" + secret + "\"");
+        // 다른 법인 사용자에게는 KR 문서·직원이 나오지 않는다
+        assertThat(json(get("/bff/v1/approvals/lookup").param("source", "approval_document").param("q", "s02").with(staffVn()), 200)).isEmpty();
+        assertThat(json(get("/bff/v1/approvals/lookup").param("source", "erp_user").param("q", "").with(staffVn()), 200).toString())
+            .doesNotContain("staff.kr").doesNotContain("ceo.kr");
+        json(get("/bff/v1/approvals/lookup").param("source", "works_item").with(staffKr()), 400);
+
+        // 저장: 볼 수 없는 문서·다른 법인 직원은 거부, 표시 이름은 클라이언트 값이 아니라 DB 값
+        assertThat(saveRefs(null, Map.of("related", Map.of("id", ceoDoc)))).isEqualTo(400);
+        assertThat(saveRefs(null, Map.of("related", Map.of("id", secret)))).isEqualTo(400);
+        assertThat(saveRefs(null, Map.of("owner", "staff.vn"))).isEqualTo(400);
+        long draft = json(postJson("/approvals/documents", Map.of("formId", s02RefForm(), "title", "s02-refs", "saveAsDraft", true,
+            "fields", Map.of("related", Map.of("id", mine, "display", "가짜"), "owner", Map.of("id", "ceo.kr", "display", "가짜")))).with(staffKr()), 200)
+            .get("docId").asLong();
+        String payload = findDoc(box("TEMP", staffKr()), draft).get("payload_json").asText();
+        assertThat(payload).doesNotContain("가짜").contains("이대표").contains("s02-lookup-mine");
+    }
+
+    @Test @Order(64)
+    void 첨부_항목은_그_문서의_첨부만_가리킬_수_있다() throws Exception {
+        // 새 문서는 아직 첨부가 없다
+        assertThat(saveRefs(null, Map.of("evidence", List.of(1)))).isEqualTo(400);
+        long draftA = json(postJson("/approvals/documents", Map.of("formId", s02RefForm(), "title", "s02-file-a", "saveAsDraft", true)).with(staffKr()), 200)
+            .get("docId").asLong();
+        long draftB = json(postJson("/approvals/documents", Map.of("formId", s02RefForm(), "title", "s02-file-b", "saveAsDraft", true)).with(staffKr()), 200)
+            .get("docId").asLong();
+        long fileA = json(approvalUpload(draftA, "증빙.pdf", PDF_BYTES).with(staffKr()), 200).get("fileId").asLong();
+
+        assertThat(saveRefs(draftB, Map.of("evidence", List.of(fileA)))).isEqualTo(400); // 다른 문서의 첨부
+        assertThat(saveRefs(draftA, Map.of("evidence", List.of(fileA, fileA + 1000)))).isEqualTo(400); // 개수 초과
+        assertThat(saveRefs(draftA, Map.of("evidence", List.of(fileA)))).isEqualTo(200);
+    }
+
     // ---------------------------------------------------------------- 헬퍼
 
     private static Connection appConnection() throws SQLException {

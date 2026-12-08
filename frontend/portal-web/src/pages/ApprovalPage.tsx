@@ -6,7 +6,8 @@ import { ApprovalLineDialog, ApprovalLineValue, LINE_TYPE_LABEL, deptLabel as de
 import { FormPickerDialog } from "../components/FormPickerDialog";
 import { DocumentHistoryTab } from "../components/DocumentHistoryTab";
 import { AgencySettings } from "../components/AgencySettings";
-import { FormFieldsInput, FormFieldsView, missingRequired } from "../components/FormFields";
+import { missingRequired } from "../components/FormFields";
+import { FormRenderer, draftDefs } from "../components/FormRenderer";
 
 const SEC_ORDER: SecurityLevel[] = ["PUBLIC", "INTERNAL", "CONFIDENTIAL"];
 
@@ -157,6 +158,12 @@ export const ApprovalPage: React.FC = () => {
   // 후결 차례: 완료 문서의 대기 후결 (본인 또는 대결자 여부는 서버가 판정)
   const pendingPost = selectedDoc?.status === "APPROVED" ? postSteps.find((s) => s.decisionStatus === "PENDING") : undefined;
   const isMine = !!selectedDoc && selectedDoc.drafterId === userId;
+  // 결재 단계 입력 항목: 서버가 판정한 editable_fields 가 있을 때만 (결재함 차례 문서). 값은 처리 요청에 함께 보내고 서버가 다시 확인한다
+  const stepEditable = selectedDoc && selectedDoc.status === "IN_PROGRESS" && box === "TODO" ? selectedDoc.editableFields : [];
+  const [stepValues, setStepValues] = useState<FormFieldValues>({});
+  // 다른 문서를 열 때만 초기화 (목록 새로고침마다 입력 중인 값을 지우지 않게)
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  useEffect(() => { setStepValues(selectedDoc?.fields ?? {}); }, [selectedDoc?.docId]);
   const isTempBox = box === "TEMP";
 
   // 참조자가 문서를 열면 읽음 처리
@@ -260,7 +267,8 @@ export const ApprovalPage: React.FC = () => {
     e.preventDefault();
     if (!selectedForm) { setPickerOpen(true); return; }
     if (!draftTitle.trim()) { alert("제목을 입력하세요."); return; }
-    const missing = missingRequired(selectedForm.fields, fieldValues);
+    // 기안자가 입력하는 항목만 필수 확인 (기안 단계 숨김·읽기 전용 항목은 뒤 단계에서 채운다)
+    const missing = missingRequired(draftDefs(selectedForm.fields, selectedForm.permissions), fieldValues);
     if (missing) { alert(`${missing}을(를) 입력하세요.`); return; }
     if (selectedForm.fields.length === 0 && !draftContent.trim()) { alert("기안 내용을 입력하세요."); return; }
     if (lineValue.line.length === 0) { alert("결재선을 지정하세요."); return; }
@@ -323,7 +331,11 @@ export const ApprovalPage: React.FC = () => {
       return;
     }
     setDecisionError("");
-    if (await decideDocument(selectedDoc.docId, action, decisionComment.trim())) setDecisionComment("");
+    // 반려에는 항목 값을 싣지 않는다. 그 밖의 처리는 이 단계 편집 항목만 골라 보낸다
+    const fields = action !== "REJECT" && stepEditable.length > 0
+      ? Object.fromEntries(stepEditable.filter((k) => k in stepValues).map((k) => [k, stepValues[k]]))
+      : undefined;
+    if (await decideDocument(selectedDoc.docId, action, decisionComment.trim(), fields)) setDecisionComment("");
   };
 
   const postComment = async () => {
@@ -545,6 +557,8 @@ export const ApprovalPage: React.FC = () => {
                         <button type="button" className="btn btn-sm" onClick={() => void redraft(selectedDoc)}>재기안</button>
                       )}
                       <button type="button" className="btn btn-sm" onClick={handlePdfExport}>PDF 출력</button>
+                      {/* 화면에 보이는 문서(서버가 숨김 항목을 이미 뺀 것)를 그대로 인쇄한다 */}
+                      <button type="button" className="btn btn-sm" onClick={() => window.print()}>인쇄</button>
                     </>
                   )}
                   <button type="button" className="btn btn-sm" onClick={() => setSelectedDocId(null)}>☰ 목록</button>
@@ -559,7 +573,8 @@ export const ApprovalPage: React.FC = () => {
                 <div className="appr-doc-body">
                   <div>
                   <div className="appr-paper">
-                    <h2 className="appr-paper-title">{selectedDoc.formName}</h2>
+                    {selectedDoc.formLayout?.paper === "A4_LANDSCAPE" && <style>{"@page { size: A4 landscape; }"}</style>}
+                    <h2 className="appr-paper-title">{selectedDoc.formLayout?.header?.title || selectedDoc.formName}</h2>
                     <div className="appr-paper-head">
                       <table className="appr-info">
                         <tbody>
@@ -605,7 +620,13 @@ export const ApprovalPage: React.FC = () => {
                     <table className="appr-subject"><tbody><tr><th>제목</th><td>{selectedDoc.title}</td></tr></tbody></table>
                     {(() => {
                       const defs = selectedDoc.fieldDefs ?? forms.find((f) => f.formId === selectedDoc.formId)?.fields ?? [];
-                      return defs.length > 0 && <div className="appr-paper-fields"><FormFieldsView defs={defs} values={selectedDoc.fields} /></div>;
+                      return defs.length > 0 && (
+                        <div className="appr-paper-fields">
+                          <FormRenderer mode="view" defs={defs} layout={selectedDoc.formLayout} ctx={{ files: selectedDoc.attachments }}
+                            values={stepEditable.length > 0 ? stepValues : selectedDoc.fields}
+                            editable={stepEditable} onChange={stepEditable.length > 0 ? setStepValues : undefined} />
+                        </div>
+                      );
                     })()}
                     {selectedDoc.content && <div className="appr-paper-content">{selectedDoc.content}</div>}
 
@@ -848,7 +869,8 @@ export const ApprovalPage: React.FC = () => {
           </div>
           {selectedForm && selectedForm.fields.length > 0 ? (
             <div className="field">
-              <FormFieldsInput defs={selectedForm.fields} values={fieldValues} onChange={setFieldValues} />
+              <FormRenderer mode="edit" defs={selectedForm.fields} layout={selectedForm.layout} permissions={selectedForm.permissions}
+                values={fieldValues} onChange={setFieldValues} ctx={{ files: existingFiles }} />
               {selectedForm.notes.length > 0 && (
                 <ul className="form-notes">{selectedForm.notes.map((n) => <li key={n}>{n}</li>)}</ul>
               )}

@@ -5,6 +5,8 @@ import { FormFieldsInput } from "./FormFields";
 const TYPE_LABEL: Record<FormFieldDef["type"], string> = {
   text: "한 줄 글", textarea: "여러 줄 글", richtext: "서식 있는 글(편집기)", select: "선택 목록",
   dateRange: "기간", grid: "표", cascade: "연결 목록",
+  // S02 형식. 조회 원본(lookup)·배치·권한 설정 화면은 S03 디자이너에서 연다 (그 전에는 서버 검증 오류로 안내)
+  number: "숫자", date: "날짜", user: "사원 선택", dept: "부서 선택", file: "첨부 선택", app_lookup: "다른 문서 조회", label: "안내 글(입력 없음)",
 };
 
 /** 편집 중인 항목: 줄 단위로 쓰는 값은 글 그대로 들고 있다가 저장·미리보기 때 정의로 바꾼다 */
@@ -14,7 +16,11 @@ interface DraftField {
   key: string; label: string; type: FormFieldDef["type"]; required: boolean; inline: boolean; countDays: boolean;
   optionsText: string; rowsText: string; columnsText: string; levelsText: string; treeText: string;
 }
-export interface FormDesign { categoryCode: string; retentionYears: string; notes: string; fields: DraftField[] }
+/** extra: 이 화면에서 편집하지 않는 v2 정의(schemaVersion·layout·permissions). 저장할 때 그대로 돌려보낸다 */
+export interface FormDesign {
+  categoryCode: string; retentionYears: string; notes: string; fields: DraftField[];
+  extra?: Pick<NonNullable<FormDesignPayload["schema"]>, "schemaVersion" | "layout" | "permissions">;
+}
 
 const lines = (t: string) => t.split("\n").map((l) => l.trim()).filter(Boolean);
 
@@ -44,13 +50,19 @@ const textToTree = (t: string): CascadeNode[] => {
 
 export const emptyDesign = (): FormDesign => ({ categoryCode: "", retentionYears: "", notes: "", fields: [] });
 
-export const designFromForm = (f: { fields: FormFieldDef[]; retentionYears: number | null; notes: string[] }, categoryCode: string): FormDesign => ({
+export const designFromForm = (f: { fields: FormFieldDef[]; retentionYears: number | null; notes: string[] } & NonNullable<FormDesign["extra"]>, categoryCode: string): FormDesign => ({
   categoryCode, retentionYears: f.retentionYears == null ? "" : String(f.retentionYears), notes: f.notes.join("\n"),
-  fields: f.fields.map(({ key, label, type, required, inline, countDays, options, rows, columns, levels, tree, ...base }) => ({
-    base, key, label, type, required: !!required, inline: !!inline, countDays: !!countDays,
-    optionsText: (options ?? []).join("\n"), rowsText: (rows ?? []).join("\n"), columnsText: (columns ?? []).join("\n"),
-    levelsText: (levels ?? []).join("\n"), treeText: treeToText(tree).join("\n"),
-  })),
+  extra: f.schemaVersion === 2 ? { schemaVersion: 2, layout: f.layout, permissions: f.permissions } : undefined,
+  fields: f.fields.map(({ key, label, type, required, inline, countDays, options, rows, columns, levels, tree, ...base }) => {
+    // v2 표(행 수·열 객체)는 줄 글로 바꿀 수 없으므로 base 에 그대로 두고, 글 칸이 비어 있으면 저장할 때 원래 값을 쓴다
+    const v2Grid = rows != null && !Array.isArray(rows) || (columns ?? []).some((c) => typeof c !== "string");
+    return {
+      base: v2Grid ? { ...base, rows, columns } : base, key, label, type, required: !!required, inline: !!inline, countDays: !!countDays,
+      optionsText: (options ?? []).join("\n"), rowsText: Array.isArray(rows) ? rows.join("\n") : "",
+      columnsText: v2Grid ? "" : (columns ?? []).join("\n"),
+      levelsText: (levels ?? []).join("\n"), treeText: treeToText(tree).join("\n"),
+    };
+  }),
 });
 
 const toDef = (d: DraftField, i: number): FormFieldDef => {
@@ -59,7 +71,7 @@ const toDef = (d: DraftField, i: number): FormFieldDef => {
   if (d.inline) def.inline = true;
   if (d.type === "select") def.options = lines(d.optionsText);
   if (d.type === "dateRange" && d.countDays) def.countDays = true;
-  if (d.type === "grid") { def.rows = lines(d.rowsText); def.columns = lines(d.columnsText); }
+  if (d.type === "grid" && (d.rowsText.trim() || d.columnsText.trim() || !d.base.columns)) { def.rows = lines(d.rowsText); def.columns = lines(d.columnsText); }
   if (d.type === "cascade") { def.levels = lines(d.levelsText); def.tree = textToTree(d.treeText); }
   return def;
 };
@@ -71,6 +83,7 @@ export const designToPayload = (d: FormDesign): FormDesignPayload => {
   if (d.fields.length > 0) {
     const years = d.retentionYears.trim();
     payload.schema = {
+      ...d.extra,
       ...(years ? { retentionYears: Number(years) } : {}),
       notes: lines(d.notes),
       fields: d.fields.map(toDef),

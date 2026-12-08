@@ -649,4 +649,111 @@ class ApprovalLineEditorIT {
         assertThat(decide(docId, "ARBITRARY", adminKr(), 200).get("status").asText()).isEqualTo("APPROVED");
         assertThat(myDoc(docId).get("steps").get(1).get("decision_status").asText()).isEqualTo("SKIPPED");
     }
+
+    // ---------------------------------------------------------------- 17. S02 양식 버전·단계 권한
+
+    /** v2: 총무팀 확인란(gaMemo)은 기안자에게 숨기고, 총무팀(GA_TEAM 역할) 합의자만 입력 */
+    private static Map<String, Object> s02Schema() {
+        return Map.of(
+            "schemaVersion", 2,
+            "fields", List.of(Map.of("key", "memo", "label", "메모", "type", "text"),
+                Map.of("key", "gaMemo", "label", "총무팀 확인", "type", "textarea")),
+            "layout", Map.of("sections", List.of(Map.of("columns", 1, "rows", List.of(
+                List.of(Map.of("field", "memo")), List.of(Map.of("field", "gaMemo")))))),
+            "permissions", List.of(
+                Map.of("stage", "DRAFT", "fields", List.of("gaMemo"), "access", "hidden"),
+                Map.of("stage", "AGREEMENT", "role", "GA_TEAM", "fields", List.of("gaMemo"), "access", "editable")));
+    }
+
+    private JsonNode decideWith(long docId, Map<String, Object> fields, RequestPostProcessor who, int expected) throws Exception {
+        return json(postJson("/approvals/documents/" + docId + "/decision", Map.of("decisionType", "APPROVE", "fields", fields))
+            .with(internal(who)), expected);
+    }
+
+    private static List<String> fieldKeys(JsonNode doc) throws Exception {
+        List<String> keys = new ArrayList<>();
+        for (JsonNode d : new ObjectMapper().readTree(doc.get("payload_json").asText()).path("fieldDefs")) keys.add(d.get("key").asText());
+        return keys;
+    }
+
+    @Test @Order(17)
+    void 버전_게시_뒤_새_문서는_새_버전_옛_문서는_옛_정의이고_단계_권한을_서버가_강제한다() throws Exception {
+        // 양식 생성 = version 1 게시 (기존 관리자 화면 호환)
+        long formId = json(postJson("/admin/approval-forms", Map.of("formCode", "KR_S02_FORM", "formName", "S02 양식",
+            "schema", Map.of("fields", List.of(Map.of("key", "memo", "label", "메모", "type", "text"))))).with(adminKr()), 200).get("formId").asLong();
+        JsonNode versions = json(get("/bff/v1/admin/approval-forms/" + formId + "/versions").with(adminKr()), 200);
+        assertThat(versions).hasSize(1);
+        assertThat(versions.get(0).get("status").asText()).isEqualTo("PUBLISHED");
+        assertThat(versions.get(0).get("is_current").asBoolean()).isTrue();
+        long v1 = versions.get(0).get("version_id").asLong();
+
+        long oldDoc = json(postJson("/approvals/documents", Map.of("formId", formId, "title", "s02-old", "fields", Map.of("memo", "old"),
+            "line", List.of(e("APPROVAL", "admin.kr")))).with(staffKr()), 200).get("docId").asLong();
+
+        // DRAFT → 수정 → 게시. 게시된 버전은 못 고치고, 지금 쓰는 버전은 폐기 불가
+        String base = "/admin/approval-forms/" + formId + "/versions";
+        JsonNode draft = json(postJson(base, Map.of("schema", Map.of("fields", List.of()))).with(adminKr()), 200);
+        assertThat(draft.get("status").asText()).isEqualTo("DRAFT");
+        assertThat(draft.get("versionNo").asInt()).isEqualTo(2);
+        long v2 = draft.get("versionId").asLong();
+        json(putJson(base + "/" + v2, Map.of("schema", s02Schema())).with(adminKr()), 200);
+        json(postJson(base + "/" + v2 + "/publish", Map.of()).with(adminKr()), 200);
+        json(putJson(base + "/" + v2, Map.of("schema", s02Schema())).with(adminKr()), 409);
+        json(postJson(base + "/" + v2 + "/publish", Map.of()).with(adminKr()), 409);
+        json(postJson(base + "/" + v2 + "/retire", Map.of()).with(adminKr()), 409);
+        json(postJson(base + "/" + v1 + "/retire", Map.of()).with(adminKr()), 200);
+
+        // 옛 문서는 저장 시점 정의(memo 하나)로 열리고, v1 문서는 결재 단계에서 항목을 바꿀 수 없다
+        assertThat(fieldKeys(myDoc(oldDoc))).containsExactly("memo");
+        decideWith(oldDoc, Map.of("memo", "changed"), adminKr(), 403);
+        decide(oldDoc, "APPROVE", adminKr(), 200);
+
+        // 새 문서: 기안 단계에서 숨김 항목은 입력 불가, 응답에서도 빠진다
+        Map<String, Object> body = new LinkedHashMap<>(Map.of("formId", formId, "title", "s02-new",
+            "line", List.of(e("AGREEMENT", "kr.g1"), e("APPROVAL", "admin.kr"))));
+        body.put("fields", Map.of("memo", "new", "gaMemo", "drafter"));
+        json(postJson("/approvals/documents", body).with(staffKr()), 403);
+        body.put("fields", Map.of("memo", "new"));
+        long newDoc = json(postJson("/approvals/documents", body).with(staffKr()), 200).get("docId").asLong();
+        try (Connection c = ownerConnection(); Statement st = c.createStatement();
+             java.sql.ResultSet rs = st.executeQuery("SELECT form_version_id FROM approval_documents WHERE doc_id = " + newDoc)) {
+            rs.next();
+            assertThat(rs.getLong(1)).isEqualTo(v2);
+        }
+        JsonNode mine = myDoc(newDoc);
+        assertThat(fieldKeys(mine)).containsExactly("memo");
+        assertThat(mine.get("editable_fields")).isEmpty();
+
+        // 총무팀(GA_TEAM 매핑 부서장 kr.g1) 합의 단계만 gaMemo 를 고칠 수 있다
+        JsonNode atG1 = findDoc(box("TODO", g1()), newDoc);
+        assertThat(atG1.get("editable_fields").toString()).isEqualTo("[\"gaMemo\"]");
+        decideWith(newDoc, Map.of("memo", "tampered"), g1(), 403);
+        decideWith(newDoc, Map.of("gaMemo", "확인함"), g1(), 200);
+
+        JsonNode atAdmin = findDoc(box("TODO", adminKr()), newDoc);
+        assertThat(om.readTree(atAdmin.get("payload_json").asText()).at("/fields/gaMemo").asText()).isEqualTo("확인함");
+        assertThat(atAdmin.get("editable_fields")).isEmpty();
+        decideWith(newDoc, Map.of("gaMemo", "admin"), adminKr(), 403);
+        decide(newDoc, "APPROVE", adminKr(), 200);
+
+        // 기안자에게는 끝까지 숨김 (값·정의 모두)
+        JsonNode done = myDoc(newDoc);
+        assertThat(fieldKeys(done)).doesNotContain("gaMemo");
+        assertThat(done.get("payload_json").asText()).doesNotContain("확인함");
+
+        // PDF(한글 표 양식): 결재자는 총무팀 확인란까지, 기안자 PDF 에는 숨김 항목이 없다
+        assertThat(pdfText(newDoc, adminKr())).contains("S02 양식", "메모", "new", "총무팀 확인", "확인함", "결재", "합의");
+        assertThat(pdfText(newDoc, staffKr())).contains("메모", "new").doesNotContain("총무팀 확인").doesNotContain("확인함");
+    }
+
+    private String pdfText(long docId, RequestPostProcessor who) throws Exception {
+        byte[] pdf = mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(internal(who)))
+            .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();
+        com.lowagie.text.pdf.PdfReader reader = new com.lowagie.text.pdf.PdfReader(pdf);
+        try {
+            return new com.lowagie.text.pdf.parser.PdfTextExtractor(reader).getTextFromPage(1);
+        } finally {
+            reader.close();
+        }
+    }
 }
