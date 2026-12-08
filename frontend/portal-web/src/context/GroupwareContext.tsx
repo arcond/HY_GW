@@ -23,6 +23,8 @@ export interface ApprovalFormTemplate {
   fields: FormFieldDef[];
   /** 양식 아래 안내문 */
   notes: string[];
+  /** 결재 뒤 합의(예: 부서장 결재 → 총무팀 합의)를 허용하는 양식 */
+  allowTrailingAgreement?: boolean;
 }
 
 /** 구조화 양식 항목 정의 (서버 schema_json.fields 와 같은 모양, 서버가 같은 규칙으로 다시 검증한다) */
@@ -52,7 +54,8 @@ export interface FormDesignPayload { schema?: { retentionYears?: number; notes?:
 /** 서버가 정하는 양식 정보 (관리자 양식 추가 요청에는 없다) */
 type FormSchemaKeys = "categorySort" | "retentionYears" | "fields" | "notes";
 
-export type LineEntryType = "APPROVAL" | "AGREEMENT";
+/** 후결(POST_APPROVAL)은 결재선 맨 끝, 최종 승인 뒤 확인만 한다 */
+export type LineEntryType = "APPROVAL" | "AGREEMENT" | "POST_APPROVAL";
 export interface TemplateStep { type: LineEntryType; role?: string; userId?: string }
 /** 기안자가 정한 결재선 한 줄 (순서대로) */
 export interface LineEntry { type: LineEntryType; userId: string }
@@ -70,18 +73,22 @@ export interface OrgChart { departments: OrgTree["departments"]; people: OrgPers
 
 export interface MyApprovalLine { lineId: number; name: string; entries: LineEntry[]; agreementMode: AgreementMode }
 
-/** 결재선 행 유형: 결재, 합의, 참조(순서 없음) */
-export type ApprovalStepType = "APPROVAL" | "AGREEMENT" | "REFERENCE" | "VIEWER";
+/** 결재선 행 유형: 결재, 합의, 후결, 참조·열람·부서참조(순서 없음) */
+export type ApprovalStepType = "APPROVAL" | "AGREEMENT" | "POST_APPROVAL" | "REFERENCE" | "VIEWER" | "DEPT_REFERENCE";
 
 export interface ApprovalStep {
   stepOrder: number;
+  /** 부서 참조 행은 사람이 없어 빈 값 */
   approverId: string;
   approverName: string;
   role: string;
   stepType: ApprovalStepType;
-  /** 참조 행은 UNREAD/READ, 합의 행은 AGREED/DISAGREED 를 쓴다 */
+  /** 참조 행은 UNREAD/READ, 합의 행은 AGREED/DISAGREED, 후결은 WAITING→PENDING→POST_APPROVED, 전결로 닫힌 단계는 SKIPPED */
   decisionStatus: "PENDING" | "APPROVED" | "REJECTED" | "DELEGATED" | "ARBITRARY_APPROVED"
-    | "AGREED" | "DISAGREED" | "UNREAD" | "READ";
+    | "AGREED" | "DISAGREED" | "UNREAD" | "READ" | "WAITING" | "POST_APPROVED" | "SKIPPED";
+  dueAtUtc?: string;
+  targetDeptId?: string;
+  targetDeptName?: string;
   actedBy?: string;
   comment?: string;
   decidedAtUtc?: string;
@@ -96,7 +103,11 @@ export interface ApprovalDocument {
   docNo: string | null;
   urgent: boolean;
   /** 임시 저장 문서의 결재선·참조·열람자 (이어서 작성용). 옛 임시 저장본은 line 없이 agreementUserIds 만 있다 */
-  draftLine?: { line?: LineEntry[]; agreementMode: AgreementMode; agreementUserIds: string[]; referenceUserIds: string[]; viewerUserIds: string[] };
+  draftLine?: {
+    line?: LineEntry[]; agreementMode: AgreementMode; agreementUserIds: string[]; referenceUserIds: string[]; viewerUserIds: string[];
+    deptReferenceIds: string[]; receiverDeptIds: string[];
+  };
+  drafterId: string;
   companyCode: CompanyCode;
   deptName: string;
   formId: number;
@@ -121,10 +132,60 @@ export interface ApprovalDocument {
   /** 서버가 대외비 조건 밖이라 제목·내용을 가린 문서 */
   masked: boolean;
   attachments: { fileId: number; originalName: string; fileSizeBytes: number }[];
+  /** 처리 기한·지연 (서버가 조회 시 계산). 기한이 없거나 닫힌 문서는 NONE */
+  dueAtUtc: string | null;
+  delay: ApprovalDelay;
+  dwellHours: number | null;
+  /** 재기안 문서의 원문서 */
+  originDocId: number | null;
+  /** INTERNAL = 일반, OUTBOUND = 공문(수신 부서 지정) */
+  docKind: "INTERNAL" | "OUTBOUND";
+  receipts: ApprovalReceipt[];
 }
 
+export type ApprovalDelay = "NONE" | "ON_TRACK" | "AT_RISK" | "OVERDUE";
+
+/** 공문 수신 행: 결재 완료 뒤 RECEIVED → 접수(ASSIGNED) → 처리 완료(DONE) */
+export interface ApprovalReceipt {
+  receiptId: number;
+  receiverDeptId: string;
+  receiverDeptName: string;
+  status: "WAITING" | "RECEIVED" | "ASSIGNED" | "DONE" | "CANCELLED";
+  assigneeUserId: string | null;
+  assigneeName: string | null;
+  receivedAtUtc: string | null;
+}
+
+/** 결재 처리 이력 (상신·결재·회수·재기안 등) */
+export interface ApprovalHistoryEntry {
+  historyId: number;
+  actionType: string;
+  actorName: string;
+  stepOrder: number | null;
+  fromStatus: string;
+  toStatus: string;
+  comments: string;
+  occurredAtUtc: string;
+}
+
+/** 부재·대결 설정 (위임자는 항상 서버가 로그인 사용자로 정한다) */
+export interface ApprovalAgency {
+  agencyId: number;
+  granterUserId: string;
+  granterName: string;
+  agencyUserId: string;
+  agencyName: string;
+  scope: SecurityLevel;
+  validFromUtc: string;
+  validToUtc: string;
+  active: boolean;
+}
+
+/** 결재 역할 → 부서 매핑 (예: GA_TEAM = 총무팀) */
+export interface RoleDeptMapping { roleCode: string; deptId: string; deptName: string }
+
 /** 결재 문서함 (서버 box 파라미터와 같은 값) */
-export type ApprovalBox = "TODO" | "UPCOMING" | "DRAFTED" | "DECIDED" | "REFERENCE" | "TEMP" | "DEPT_DONE" | "ALL";
+export type ApprovalBox = "TODO" | "UPCOMING" | "DRAFTED" | "DECIDED" | "REFERENCE" | "TEMP" | "DEPT_DONE" | "RECEIVED" | "ALL";
 
 /** 결재 문서 댓글 (상신된 문서의 관여자만, 본인 것만 삭제) */
 export interface ApprovalComment { commentId: number; authorName: string; authorTitle: string; body: string; createdAtUtc: string; mine: boolean }
@@ -135,6 +196,10 @@ export interface ApprovalCounts {
   referenceUnread: number;
   draftedInProgress: number;
   temp: number;
+  /** 우리 부서가 아직 접수하지 않은 공문 */
+  received: number;
+  /** 내 후결 대기 (todo 에 이미 포함) */
+  postApproval: number;
 }
 
 export interface BoardMaster {
@@ -271,7 +336,10 @@ interface GroupwareContextValue {
   addApprovalForm: (f: Omit<ApprovalFormTemplate, "formId" | FormSchemaKeys> & FormDesignPayload) => Promise<void>;
   loadFormCategories: () => Promise<FormCategory[]>;
   /** 관리자: 양식 이름·기본 결재선 등 수정. 서버가 거부하면 오류를 던진다 */
-  updateApprovalForm: (formId: number, patch: Partial<Pick<ApprovalFormTemplate, "formName" | "workflowType" | "minSecurityLevel" | "defaultSteps">> & FormDesignPayload) => Promise<void>;
+  updateApprovalForm: (formId: number, patch: Partial<Pick<ApprovalFormTemplate, "formName" | "workflowType" | "minSecurityLevel" | "defaultSteps" | "allowTrailingAgreement">> & FormDesignPayload) => Promise<void>;
+  /** 관리자: 결재 역할 → 부서 매핑 (deptId 가 비면 삭제) */
+  loadRoleDepts: () => Promise<RoleDeptMapping[]>;
+  saveRoleDept: (roleCode: string, deptId: string) => Promise<void>;
   loadOrg: () => Promise<OrgTree>;
   loadOrgChart: () => Promise<OrgChart>;
   /** 양식 기본 결재선을 로그인 사용자 기준 실제 사람으로 */
@@ -296,6 +364,19 @@ interface GroupwareContextValue {
   addApprovalComment: (docId: number, body: string) => Promise<ApprovalComment[]>;
   deleteApprovalComment: (commentId: number) => Promise<void>;
   downloadApprovalPdf: (docId: number, docNo: string) => Promise<void>;
+  /** 결재 이력 (참여자가 아니면 서버가 403) */
+  loadApprovalHistory: (docId: number) => Promise<ApprovalHistoryEntry[]>;
+  /** 회수: 1단계 미처리 진행 문서를 임시 저장으로 되돌린다. 성공 시 true */
+  withdrawDocument: (docId: number) => Promise<boolean>;
+  /** 재기안: 완료·반려 문서를 새 임시 저장 문서로 복사. 성공 시 새 docId */
+  redraftDocument: (docId: number) => Promise<number | null>;
+  /** 공문 접수(담당자 지정)·처리 완료. 성공 시 true */
+  assignReceipt: (receiptId: number, assigneeUserId: string) => Promise<boolean>;
+  completeReceipt: (receiptId: number) => Promise<boolean>;
+  loadAgencies: () => Promise<ApprovalAgency[]>;
+  /** validTo: ISO-8601 (오프셋 포함). 서버가 기간 90일·대결자 재직 여부를 검증한다 */
+  createAgency: (agencyUserId: string, scope: SecurityLevel, validFrom: string, validTo: string) => Promise<void>;
+  revokeAgency: (agencyId: number) => Promise<void>;
 
   boards: BoardMaster[];
   addBoard: (b: NewBoard) => Promise<void>;
@@ -326,6 +407,11 @@ export interface DraftRequest {
   agreementMode: AgreementMode;
   referenceUserIds: string[];
   viewerUserIds: string[];
+  /** 부서 참조: 상신 직후부터 해당 부서원이 본다 */
+  deptReferenceIds: string[];
+  /** 공문이면 OUTBOUND + 수신 부서 (같은 법인) */
+  docKind: "INTERNAL" | "OUTBOUND";
+  receiverDeptIds: string[];
   urgent: boolean;
   /** 구조화 양식 항목 값 */
   fields: FormFieldValues;
@@ -335,7 +421,7 @@ export interface DraftRequest {
   saveAsDraft: boolean;
 }
 
-const EMPTY_COUNTS: ApprovalCounts = { todo: 0, upcoming: 0, referenceUnread: 0, draftedInProgress: 0, temp: 0 };
+const EMPTY_COUNTS: ApprovalCounts = { todo: 0, upcoming: 0, referenceUnread: 0, draftedInProgress: 0, temp: 0, received: 0, postApproval: 0 };
 
 const EMPTY_BOARD_PAGE: BoardPostPage = { items: [], total: 0, page: 1, size: 20 };
 
@@ -417,6 +503,7 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
         line: Array.isArray(l.line) ? (l.line as Record<string, unknown>[]).map((e) => ({ type: String(e.type) as LineEntryType, userId: String(e.userId) })) : undefined,
         agreementMode: l.agreementMode === "PARALLEL" ? "PARALLEL" : "SEQUENTIAL",
         agreementUserIds: ids(l.agreementUserIds), referenceUserIds: ids(l.referenceUserIds), viewerUserIds: ids(l.viewerUserIds),
+        deptReferenceIds: ids(l.deptReferenceIds), receiverDeptIds: ids(l.receiverDeptIds),
       };
     }
   } catch { contentText = ""; }
@@ -426,6 +513,7 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     docNo: d.doc_no ? String(d.doc_no) : null,
     urgent: Boolean(d.is_urgent),
     draftLine,
+    drafterId: String(d.drafter_user_id ?? ""),
     companyCode: String(d.company_code) as CompanyCode,
     deptName: String(d.dept_name ?? d.dept_id),
     formId: Number(d.form_id),
@@ -448,10 +536,28 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
       originalName: String(a.original_name),
       fileSizeBytes: Number(a.file_size_bytes || 0),
     })),
+    dueAtUtc: d.due_at ? String(d.due_at) : null,
+    delay: (["ON_TRACK", "AT_RISK", "OVERDUE"].includes(String(d.delay)) ? String(d.delay) : "NONE") as ApprovalDelay,
+    dwellHours: d.dwell_hours == null ? null : Number(d.dwell_hours),
+    originDocId: d.origin_doc_id == null ? null : Number(d.origin_doc_id),
+    docKind: d.doc_kind === "OUTBOUND" ? "OUTBOUND" : "INTERNAL",
+    receipts: ((Array.isArray(d.receipts) ? d.receipts : []) as Record<string, unknown>[]).map((r) => ({
+      receiptId: Number(r.receipt_id),
+      receiverDeptId: String(r.receiver_dept_id),
+      receiverDeptName: String(r.receiver_dept_name ?? r.receiver_dept_id),
+      status: String(r.status) as ApprovalReceipt["status"],
+      assigneeUserId: r.assignee_user_id ? String(r.assignee_user_id) : null,
+      assigneeName: r.assignee_name ? String(r.assignee_name) : null,
+      receivedAtUtc: r.received_at_utc ? String(r.received_at_utc) : null,
+    })),
     steps: rawSteps.map((s) => ({
       stepOrder: Number(s.step_order),
-      approverId: String(s.approver_user_id),
-      approverName: String(s.approver_name ?? s.approver_user_id),
+      approverId: s.approver_user_id ? String(s.approver_user_id) : "",
+      // 부서 참조 행은 사람 대신 부서 이름
+      approverName: String(s.approver_name ?? s.target_dept_name ?? s.approver_user_id ?? ""),
+      dueAtUtc: s.due_at ? String(s.due_at) : undefined,
+      targetDeptId: s.target_dept_id ? String(s.target_dept_id) : undefined,
+      targetDeptName: s.target_dept_name ? String(s.target_dept_name) : undefined,
       approverTitle: s.approver_title ? String(s.approver_title) : "",
       approverDept: s.approver_dept ? String(s.approver_dept) : "",
       role: String(s.step_type),
@@ -482,7 +588,7 @@ const parseSteps = (raw: unknown): TemplateStep[] => {
   try {
     const arr = typeof raw === "string" ? JSON.parse(raw) : raw;
     return (Array.isArray(arr) ? arr : []).map((s: Record<string, unknown>) => ({
-      type: s.type === "AGREEMENT" ? "AGREEMENT" : "APPROVAL",
+      type: (s.type === "AGREEMENT" ? "AGREEMENT" : "APPROVAL") as LineEntryType,
       ...(s.userId ? { userId: String(s.userId) } : { role: String(s.role || "DEPT_HEAD") }),
     }));
   } catch { return []; }
@@ -587,6 +693,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         minSecurityLevel: (String(r.min_security_level) as SecurityLevel) || "INTERNAL",
         defaultSteps: parseSteps(r.default_steps_json),
         categorySort: Number(r.category_sort ?? 99),
+        allowTrailingAgreement: r.allow_trailing_agreement === true,
         ...parseSchema(r.schema_json),
       })));
 
@@ -733,6 +840,9 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     agreementMode: d.agreementMode,
     referenceUserIds: d.referenceUserIds,
     viewerUserIds: d.viewerUserIds,
+    deptReferenceIds: d.deptReferenceIds,
+    docKind: d.docKind,
+    receiverDeptIds: d.receiverDeptIds,
     fields: d.fields,
     opinion: d.opinion,
     saveAsDraft: d.saveAsDraft,
@@ -812,6 +922,66 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     a.download = `${docNo}.pdf`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const loadApprovalHistory = useCallback(async (docId: number): Promise<ApprovalHistoryEntry[]> =>
+    (await api<Record<string, unknown>[]>(`/approvals/documents/${docId}/history`)).map((h) => ({
+      historyId: Number(h.history_id), actionType: String(h.action_type ?? ""),
+      actorName: String(h.actor_name ?? h.actor_user_id ?? ""), stepOrder: h.step_order == null ? null : Number(h.step_order),
+      fromStatus: String(h.from_status ?? ""), toStatus: String(h.to_status ?? ""), comments: String(h.comments ?? ""),
+      occurredAtUtc: String(h.occurred_at_utc ?? ""),
+    })), [api]);
+
+  /** 서버가 거부하면 사유를 alert 하고 false. 성공하면 목록·건수를 새로 고친다 */
+  const runAction = async <T,>(label: string, path: string, body: unknown = {}): Promise<T | null> => {
+    let out: T;
+    try {
+      out = await api<T>(path, { method: "POST", body: JSON.stringify(body) });
+    } catch (e) {
+      alert(`${label}이(가) 거부되었습니다: ${e instanceof Error ? e.message : String(e)}`);
+      return null;
+    }
+    await refreshAll();
+    return out;
+  };
+
+  const withdrawDocument = async (docId: number) =>
+    (await runAction("회수", `/approvals/documents/${docId}/withdraw`)) != null;
+
+  const redraftDocument = async (docId: number) => {
+    const r = await runAction<{ docId: number }>("재기안", `/approvals/documents/${docId}/redraft`);
+    return r ? Number(r.docId) : null;
+  };
+
+  const assignReceipt = async (receiptId: number, assigneeUserId: string) =>
+    (await runAction("공문 접수", `/approvals/receipts/${receiptId}/assign`, { assigneeUserId })) != null;
+
+  const completeReceipt = async (receiptId: number) =>
+    (await runAction("공문 처리 완료", `/approvals/receipts/${receiptId}/complete`)) != null;
+
+  const loadAgencies = useCallback(async (): Promise<ApprovalAgency[]> =>
+    (await api<Record<string, unknown>[]>("/approvals/agencies")).map((g) => ({
+      agencyId: Number(g.agency_id), granterUserId: String(g.granter_user_id), granterName: String(g.granter_name ?? g.granter_user_id),
+      agencyUserId: String(g.agency_user_id), agencyName: String(g.agency_name ?? g.agency_user_id),
+      scope: String(g.agency_scope) as SecurityLevel, validFromUtc: String(g.valid_from_utc), validToUtc: String(g.valid_to_utc),
+      active: g.active_yn === true,
+    })), [api]);
+
+  const createAgency = async (agencyUserId: string, scope: SecurityLevel, validFrom: string, validTo: string) => {
+    await api("/approvals/agencies", { method: "POST", body: JSON.stringify({ agencyUserId, scope, validFrom, validTo }) });
+  };
+
+  const revokeAgency = async (agencyId: number) => {
+    await api(`/approvals/agencies/${agencyId}`, { method: "DELETE" });
+  };
+
+  const loadRoleDepts = useCallback(async (): Promise<RoleDeptMapping[]> =>
+    (await api<Record<string, unknown>[]>("/admin/approval-role-depts")).map((r) => ({
+      roleCode: String(r.role_code), deptId: String(r.dept_id), deptName: String(r.dept_name ?? r.dept_id),
+    })), [api]);
+
+  const saveRoleDept = async (roleCode: string, deptId: string) => {
+    await api("/admin/approval-role-depts", { method: "PUT", body: JSON.stringify({ roleCode, deptId }) });
   };
 
   const uploadApprovalAttachment = async (docId: number, file: File): Promise<boolean> => {
@@ -947,6 +1117,8 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       forms, addApprovalForm, updateApprovalForm, loadFormCategories, loadOrg, loadOrgChart, loadDefaultLine, loadMyLines, saveMyLine, deleteMyLine, documents, draftDocument, updateDraft, discardDraft,
       uploadApprovalAttachment, deleteApprovalAttachment, downloadApprovalAttachment, decideDocument, downloadApprovalPdf,
       approvalCounts, loadApprovalBox, markReferenceRead, loadApprovalComments, addApprovalComment, deleteApprovalComment,
+      loadApprovalHistory, withdrawDocument, redraftDocument, assignReceipt, completeReceipt, loadAgencies, createAgency, revokeAgency,
+      loadRoleDepts, saveRoleDept,
       boards, addBoard, recentPosts, recentPostsTotal, boardPage, loadBoardPosts, loadPostDetail, addPost, updatePost, deletePost,
       downloadAttachment, addComment,
       mails, sendMail,

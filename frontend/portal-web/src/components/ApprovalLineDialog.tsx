@@ -6,10 +6,22 @@ export interface ApprovalLineValue {
   agreementMode: AgreementMode;
   referenceIds: string[];
   viewerIds: string[];
+  /** 부서 참조 (부서원 전체가 상신 직후부터 본다) */
+  deptReferenceIds: string[];
+  /** 공문 수신 부서. 비어 있지 않으면 공문(OUTBOUND)으로 상신한다 */
+  receiverDeptIds: string[];
 }
 
-type RightTab = "line" | "ref" | "viewer";
-export const LINE_TYPE_LABEL: Record<LineEntryType, string> = { APPROVAL: "결재", AGREEMENT: "합의" };
+type RightTab = "line" | "ref" | "viewer" | "deptRef" | "receiver";
+export const LINE_TYPE_LABEL: Record<LineEntryType, string> = { APPROVAL: "결재", AGREEMENT: "합의", POST_APPROVAL: "후결" };
+/** 서버 상한과 같은 값 (서버가 다시 검증한다) */
+const MAX_POST_APPROVALS = 3;
+const MAX_DEPT_REFERENCES = 5;
+const MAX_RECEIVER_DEPTS = 10;
+
+/** 부서 표시: 이름 (조직도에 없으면 ID) */
+export const deptLabel = (org: OrgTree | null, deptId: string) =>
+  org?.departments.find((d) => d.deptId === deptId)?.deptName ?? deptId;
 
 /** 사람 표시: 이름 직위 (조직도에 없으면 ID) */
 export const memberLabel = (org: OrgTree | null, userId: string) => {
@@ -25,9 +37,11 @@ export const ApprovalLineDialog: React.FC<{
   org: OrgTree | null;
   formId: number;
   value: ApprovalLineValue;
+  /** 양식이 결재 뒤 합의를 허용하는지 (예: 휴가신청서 총무팀 합의) */
+  allowTrailingAgreement?: boolean;
   onApply: (v: ApprovalLineValue) => void;
   onClose: () => void;
-}> = ({ org, formId, value, onApply, onClose }) => {
+}> = ({ org, formId, value, allowTrailingAgreement = false, onApply, onClose }) => {
   const { userId: me, loadDefaultLine, loadMyLines, saveMyLine, deleteMyLine, loadOrgChart } = useGroupware();
   const [v, setV] = useState<ApprovalLineValue>(value);
   const [leftTab, setLeftTab] = useState<"org" | "mine">("org");
@@ -68,6 +82,7 @@ export const ApprovalLineDialog: React.FC<{
   const add = (uid: string) => {
     if (uid === me) { alert("기안자 본인은 넣을 수 없습니다."); return; }
     if (used.has(uid)) { alert("이미 결재선·참조자·열람자에 들어 있는 사람입니다."); return; }
+    if (rightTab === "deptRef" || rightTab === "receiver") { alert("부서 참조·수신처에는 부서 이름 옆 '부서 추가'로 넣으세요."); return; }
     if (rightTab === "line") {
       if (v.line.length >= 15) { alert("결재선은 15명까지입니다."); return; }
       setV({ ...v, line: [...v.line, { type: "APPROVAL", userId: uid }] });
@@ -87,9 +102,23 @@ export const ApprovalLineDialog: React.FC<{
     setLine(line);
   };
 
+  /** 부서 참조·수신처에 부서 추가 (같은 법인 활성 부서인지는 서버가 확인) */
+  const addDept = (deptId: string) => {
+    const key = rightTab === "deptRef" ? "deptReferenceIds" : "receiverDeptIds";
+    const max = rightTab === "deptRef" ? MAX_DEPT_REFERENCES : MAX_RECEIVER_DEPTS;
+    if (v[key].includes(deptId)) return;
+    if (v[key].length >= max) { alert(`${rightTab === "deptRef" ? "부서 참조" : "수신 부서"}는 ${max}개까지입니다.`); return; }
+    setV({ ...v, [key]: [...v[key], deptId] });
+  };
+  const deptTab = rightTab === "deptRef" || rightTab === "receiver";
+
   const apply = () => {
-    if (v.line.length === 0) { alert("결재선에 한 명 이상 넣으세요."); return; }
-    if (v.line[v.line.length - 1].type !== "APPROVAL") { alert("마지막 단계는 결재여야 합니다."); return; }
+    const ordered = v.line.filter((e) => e.type !== "POST_APPROVAL");
+    const firstPost = v.line.findIndex((e) => e.type === "POST_APPROVAL");
+    if (!ordered.some((e) => e.type === "APPROVAL")) { alert("결재자를 한 명 이상 넣으세요."); return; }
+    if (firstPost >= 0 && v.line.slice(firstPost).some((e) => e.type !== "POST_APPROVAL")) { alert("후결은 결재선 맨 끝에만 둘 수 있습니다."); return; }
+    if (v.line.length - ordered.length > MAX_POST_APPROVALS) { alert(`후결은 ${MAX_POST_APPROVALS}명까지입니다.`); return; }
+    if (!allowTrailingAgreement && ordered[ordered.length - 1].type !== "APPROVAL") { alert("마지막 단계는 결재여야 합니다."); return; }
     onApply(v);
   };
 
@@ -124,6 +153,10 @@ export const ApprovalLineDialog: React.FC<{
         <div className="line-org-dept" style={{ paddingLeft: 8 + depth * 14 }} onClick={toggle} role="button" tabIndex={0}
           onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } }} aria-expanded={open}>
           {open ? "▾" : "▸"} {d.deptName}
+          {deptTab && (
+            <button type="button" className="btn btn-sm" style={{ marginLeft: 8 }} disabled={(rightTab === "deptRef" ? v.deptReferenceIds : v.receiverDeptIds).includes(d.deptId)}
+              onClick={(e) => { e.stopPropagation(); addDept(d.deptId); }}>부서 추가</button>
+          )}
         </div>
         {open && tree?.members.filter((m) => m.deptId === d.deptId).map((m) => memberRow(m, depth + 1))}
         {open && (children.get(d.deptId) ?? []).map((c) => renderDept(c, depth + 1))}
@@ -137,13 +170,13 @@ export const ApprovalLineDialog: React.FC<{
       .filter((m, i, arr) => arr.findIndex((x) => x.userId === m.userId) === i)
     : [];
 
-  const simpleList = (ids: string[], key: "referenceIds" | "viewerIds") => (
+  const simpleList = (ids: string[], key: "referenceIds" | "viewerIds" | "deptReferenceIds" | "receiverDeptIds") => (
     <table className="table">
       <tbody>
         {ids.length === 0 && <tr><td style={{ color: "#64748b" }}>왼쪽 조직도에서 추가하세요.</td></tr>}
         {ids.map((id) => (
           <tr key={id}>
-            <td>{memberLabel(org, id)} <small>({id})</small></td>
+            <td>{key === "deptReferenceIds" || key === "receiverDeptIds" ? `🏢 ${deptLabel(tree, id)}` : memberLabel(org, id)} <small>({id})</small></td>
             <td style={{ width: 40 }}>
               <button type="button" className="btn btn-sm" aria-label="삭제" onClick={() => setV({ ...v, [key]: ids.filter((x) => x !== id) })}>✕</button>
             </td>
@@ -201,6 +234,8 @@ export const ApprovalLineDialog: React.FC<{
               <button type="button" className={`tab-btn ${rightTab === "line" ? "active" : ""}`} onClick={() => setRightTab("line")}>결재선 ({v.line.length})</button>
               <button type="button" className={`tab-btn ${rightTab === "ref" ? "active" : ""}`} onClick={() => setRightTab("ref")}>참조자 ({v.referenceIds.length})</button>
               <button type="button" className={`tab-btn ${rightTab === "viewer" ? "active" : ""}`} onClick={() => setRightTab("viewer")}>열람자 ({v.viewerIds.length})</button>
+              <button type="button" className={`tab-btn ${rightTab === "deptRef" ? "active" : ""}`} onClick={() => { setRightTab("deptRef"); setLeftTab("org"); }}>부서 참조 ({v.deptReferenceIds.length})</button>
+              <button type="button" className={`tab-btn ${rightTab === "receiver" ? "active" : ""}`} onClick={() => { setRightTab("receiver"); setLeftTab("org"); }}>공문 수신처 ({v.receiverDeptIds.length})</button>
             </div>
             {rightTab === "line" && (
               <>
@@ -216,6 +251,7 @@ export const ApprovalLineDialog: React.FC<{
                             onChange={(ev) => setLine(v.line.map((x, j) => (j === i ? { ...x, type: ev.target.value as LineEntryType } : x)))}>
                             <option value="APPROVAL">결재</option>
                             <option value="AGREEMENT">합의</option>
+                            <option value="POST_APPROVAL">후결</option>
                           </select>
                         </td>
                         <td>{memberLabel(org, e.userId)} <small>({e.userId})</small></td>
@@ -240,6 +276,24 @@ export const ApprovalLineDialog: React.FC<{
             )}
             {rightTab === "ref" && simpleList(v.referenceIds, "referenceIds")}
             {rightTab === "viewer" && simpleList(v.viewerIds, "viewerIds")}
+            {rightTab === "deptRef" && (
+              <>
+                <p className="line-dialog-hint">지정한 부서의 부서원 모두가 상신 직후부터 참조함에서 봅니다 (최대 {MAX_DEPT_REFERENCES}개).</p>
+                {simpleList(v.deptReferenceIds, "deptReferenceIds")}
+              </>
+            )}
+            {rightTab === "receiver" && (
+              <>
+                <p className="line-dialog-hint">수신처를 넣으면 공문으로 상신됩니다. 결재가 끝나면 수신 부서의 수신 문서함에 도착합니다 (같은 법인, 최대 {MAX_RECEIVER_DEPTS}개).</p>
+                {simpleList(v.receiverDeptIds, "receiverDeptIds")}
+              </>
+            )}
+            {rightTab === "line" && (
+              <p className="line-dialog-hint">
+                후결은 맨 끝에 두며 최종 승인 뒤 확인만 합니다 (최대 {MAX_POST_APPROVALS}명).
+                {allowTrailingAgreement ? " 이 양식은 결재 뒤 합의(예: 총무팀 합의)를 허용합니다." : ""}
+              </p>
+            )}
           </div>
         </div>
         <div style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginTop: 12 }}>

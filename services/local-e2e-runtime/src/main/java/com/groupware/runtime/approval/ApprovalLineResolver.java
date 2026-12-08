@@ -58,11 +58,20 @@ public class ApprovalLineResolver {
     /** 계산된 결재 단계 (순서는 1부터, 병렬 합의는 같은 번호). stepType = APPROVAL | AGREEMENT */
     public record ResolvedStep(int stepOrder, String stepType, String role, String approverUserId, int timeoutHours) {}
 
-    /** 최종 결재선: 순서 있는 결재·합의 단계 + 순서 없는 참조자·열람자 */
-    public record ResolvedLine(List<ResolvedStep> steps, List<String> referenceUserIds, List<String> viewerUserIds) {}
+    /** 최종 결재선: 순서 있는 결재·합의 단계 + 순서 없는 참조자·열람자 + 후결자(최종 승인 뒤 확인, 결과에 영향 없음) */
+    public record ResolvedLine(List<ResolvedStep> steps, List<String> referenceUserIds, List<String> viewerUserIds,
+                               List<String> postApprovalUserIds) {
+        public ResolvedLine(List<ResolvedStep> steps, List<String> referenceUserIds, List<String> viewerUserIds) {
+            this(steps, referenceUserIds, viewerUserIds, List.of());
+        }
+    }
 
-    /** 기안자가 편집한 결재선의 한 줄 (type = APPROVAL | AGREEMENT) */
+    /** 기안자가 편집한 결재선의 한 줄 (type = APPROVAL | AGREEMENT | POST_APPROVAL) */
     public record LineEntry(String type, String userId) {}
+
+    /** 후결자 수 상한 · 부서 참조 수 상한 */
+    static final int MAX_POST_APPROVALS = 3;
+    static final int MAX_DEPT_REFERENCES = 5;
 
     // ── 기존 방식: 양식 결재선 + 추가 합의(뒤에 붙음) ─────────────────────
 
@@ -101,19 +110,57 @@ public class ApprovalLineResolver {
 
     /** 기안자가 조직도에서 직접 편집한 결재선을 검증하고 단계 번호를 매긴다 */
     public ResolvedLine resolveCustomLine(String companyCode, String drafterUserId, Object rawLine, Object rawMode,
-                                          Object rawReferences, Object rawViewers) {
-        List<LineEntry> entries = parseLine(companyCode, drafterUserId, rawLine);
+                                          Object rawReferences, Object rawViewers, boolean allowTrailingAgreement) {
+        List<LineEntry> entries = parseLine(companyCode, drafterUserId, rawLine, allowTrailingAgreement, true);
         boolean parallel = isParallel(rawMode);
         Set<String> taken = new HashSet<>();
         taken.add(drafterUserId);
         List<ResolvedStep> steps = new ArrayList<>();
+        List<String> postApprovals = new ArrayList<>();
         for (LineEntry e : entries) {
             taken.add(e.userId());
-            steps.add(new ResolvedStep(0, e.type(), e.type(), e.userId(), 24));
+            if ("POST_APPROVAL".equals(e.type())) {
+                postApprovals.add(e.userId());
+            } else {
+                steps.add(new ResolvedStep(0, e.type(), e.type(), e.userId(), 24));
+            }
         }
         List<String> references = parseUnordered(companyCode, taken, rawReferences, "참조자");
         List<String> viewers = parseUnordered(companyCode, taken, rawViewers, "열람자");
-        return new ResolvedLine(number(steps, parallel), references, viewers);
+        return new ResolvedLine(number(steps, parallel), references, viewers, postApprovals);
+    }
+
+    /**
+     * 부서 ID 목록(부서 참조·공문 수신처): 같은 법인의 활성 부서만, 중복 제거, 상한.
+     * 부서원 판정은 열람 때 DB의 현재 배정으로 한다 (요청 값으로 사람을 넣지 않음).
+     */
+    public List<String> parseDeptIds(String companyCode, Object raw, int max, String label) {
+        if (raw == null) return List.of();
+        if (!(raw instanceof List<?> list)) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, label + " 목록 형식이 올바르지 않습니다.");
+        }
+        Set<String> unique = new java.util.LinkedHashSet<>();
+        for (Object o : list) {
+            if (!(o instanceof String id) || !id.trim().matches(USER_ID_PATTERN)) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, label + " ID가 올바르지 않습니다.");
+            }
+            unique.add(id.trim());
+        }
+        if (unique.size() > max) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, label + "는 최대 " + max + "개까지 지정할 수 있습니다.");
+        }
+        for (String deptId : unique) requireActiveDept(companyCode, deptId, label);
+        return new ArrayList<>(unique);
+    }
+
+    /** 활성 법인의 활성 부서인지 확인한다 (타 법인 부서 거부) */
+    public void requireActiveDept(String companyCode, String deptId, String label) {
+        Integer n = jdbc.queryForObject(
+            "SELECT COUNT(*) FROM erp_departments WHERE dept_id = ? AND company_code = ? AND active_yn = TRUE",
+            Integer.class, deptId, companyCode);
+        if (n == null || n == 0) {
+            throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY, label + "는 법인 " + companyCode + "의 활성 부서여야 합니다: " + deptId);
+        }
     }
 
     /** 합의 방식: null·SEQUENTIAL = 순차, PARALLEL = 병렬 */
@@ -125,7 +172,17 @@ public class ApprovalLineResolver {
 
     /** 편집 결재선 검증 (나의 결재선 저장에도 같은 규칙). 순서는 요청 그대로 */
     public List<LineEntry> parseLine(String companyCode, String drafterUserId, Object rawLine) {
-        if (!(rawLine instanceof List<?> list) || list.isEmpty() || list.size() > MAX_CUSTOM_STEPS) {
+        return parseLine(companyCode, drafterUserId, rawLine, false, false);
+    }
+
+    /**
+     * @param allowTrailingAgreement 양식 옵션: 결재선이 합의로 끝나도 된다 (예: 부서장 결재 → 총무팀 합의).
+     *                               그래도 결재(APPROVAL)는 1명 이상 있어야 한다.
+     * @param allowPostApproval      후결(POST_APPROVAL) 항목 허용: 결재·합의 뒤에만, 최대 3명
+     */
+    List<LineEntry> parseLine(String companyCode, String drafterUserId, Object rawLine,
+                              boolean allowTrailingAgreement, boolean allowPostApproval) {
+        if (!(rawLine instanceof List<?> list) || list.isEmpty() || list.size() > MAX_CUSTOM_STEPS + MAX_POST_APPROVALS) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "결재선은 1~" + MAX_CUSTOM_STEPS + "명이어야 합니다.");
         }
         List<LineEntry> entries = new ArrayList<>();
@@ -136,8 +193,13 @@ public class ApprovalLineResolver {
             }
             String id = rawId.trim();
             String type = rawType.trim().toUpperCase(Locale.ROOT);
-            if (!id.matches(USER_ID_PATTERN) || !("APPROVAL".equals(type) || "AGREEMENT".equals(type))) {
+            boolean post = allowPostApproval && "POST_APPROVAL".equals(type);
+            if (!id.matches(USER_ID_PATTERN) || !("APPROVAL".equals(type) || "AGREEMENT".equals(type) || post)) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "결재선 항목이 올바르지 않습니다.");
+            }
+            // 후결은 결재·합의가 모두 끝난 뒤에 확인하므로 결재선 맨 뒤에만 둘 수 있다
+            if (!post && !entries.isEmpty() && "POST_APPROVAL".equals(entries.get(entries.size() - 1).type())) {
+                throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "후결자는 결재선 맨 뒤에만 둘 수 있습니다.");
             }
             if (id.equals(drafterUserId)) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "기안자 본인은 결재선에 넣을 수 없습니다.");
@@ -145,11 +207,21 @@ public class ApprovalLineResolver {
             if (!seen.add(id)) {
                 throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "같은 사람을 결재선에 두 번 넣을 수 없습니다: " + id);
             }
-            requireActiveMember(companyCode, id, "APPROVAL".equals(type) ? "결재자" : "합의자");
+            requireActiveMember(companyCode, id, switch (type) { case "APPROVAL" -> "결재자"; case "AGREEMENT" -> "합의자"; default -> "후결자"; });
             entries.add(new LineEntry(type, id));
         }
-        // 최종 결정은 결재자가 한다 (합의로 끝나는 결재선은 최종 결재권자가 없다)
-        if (!"APPROVAL".equals(entries.get(entries.size() - 1).type())) {
+        List<LineEntry> ordered = entries.stream().filter(en -> !"POST_APPROVAL".equals(en.type())).toList();
+        if (entries.size() - ordered.size() > MAX_POST_APPROVALS) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "후결자는 최대 " + MAX_POST_APPROVALS + "명까지 지정할 수 있습니다.");
+        }
+        if (ordered.size() > MAX_CUSTOM_STEPS) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "결재선은 1~" + MAX_CUSTOM_STEPS + "명이어야 합니다.");
+        }
+        // 최종 결정은 결재자가 한다 (합의로 끝나는 결재선은 최종 결재권자가 없다) — 양식이 허용하면 합의로 끝날 수 있다
+        if (ordered.stream().noneMatch(en -> "APPROVAL".equals(en.type()))) {
+            throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "결재선에 결재자가 한 명 이상 있어야 합니다.");
+        }
+        if (!allowTrailingAgreement && !"APPROVAL".equals(ordered.get(ordered.size() - 1).type())) {
             throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "결재선의 마지막은 결재자여야 합니다.");
         }
         return entries;
@@ -203,7 +275,7 @@ public class ApprovalLineResolver {
     }
 
     /** 활성 법인에 유효 배정이 있는 재직자인지 확인한다 (타 법인·퇴사자·만료 겸직 거부) */
-    private void requireActiveMember(String company, String userId, String label) {
+    void requireActiveMember(String company, String userId, String label) {
         if (!isActiveMember(company, userId)) {
             throw new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
                 label + "는 법인 " + company + "의 재직자여야 합니다: " + userId);
@@ -335,9 +407,18 @@ public class ApprovalLineResolver {
                     throw new ResponseStatusException(HttpStatus.INTERNAL_SERVER_ERROR, "양식 결재선 정의가 올바르지 않습니다.");
                 }
                 String r = role;
-                approver = findApprover(companyCode, drafterUserId, drafterDeptId, role)
-                    .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
-                        "결재선을 구성할 수 없습니다: 법인 " + companyCode + "에 '" + r + "' 결재자가 없습니다."));
+                Optional<String> mappedDept = mappedDept(companyCode, role);
+                if (mappedDept.isPresent()) {
+                    // 부서 매핑 역할(예: GA_TEAM 총무팀): 기안자 계층과 무관하게 매핑된 부서의 부서장
+                    approver = deptHead(companyCode, mappedDept.get())
+                        .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                            "결재선을 구성할 수 없습니다: '" + r + "' 부서에 부서장이 없습니다."));
+                    if (approver.equals(drafterUserId)) continue; // 기안자 본인이 그 부서장이면 자기 결재 불가 → 건너뜀
+                } else {
+                    approver = findApprover(companyCode, drafterUserId, drafterDeptId, role)
+                        .orElseThrow(() -> new ResponseStatusException(HttpStatus.UNPROCESSABLE_ENTITY,
+                            "결재선을 구성할 수 없습니다: 법인 " + companyCode + "에 '" + r + "' 결재자가 없습니다."));
+                }
             }
 
             // 동일인이 연속 단계에 배정되면 한 번만 결재 (예: 부서장이 곧 법인장인 소규모 법인)
@@ -410,6 +491,25 @@ public class ApprovalLineResolver {
             deptId = parents.isEmpty() ? null : parents.get(0);
         }
         return Optional.empty();
+    }
+
+    /** 법인별 역할 → 부서 매핑 (approval_role_depts, 관리자가 지정). 활성 부서만 */
+    private Optional<String> mappedDept(String company, String role) {
+        List<String> depts = jdbc.queryForList(
+            "SELECT r.dept_id FROM approval_role_depts r JOIN erp_departments d ON d.dept_id = r.dept_id AND d.company_code = r.company_code " +
+            "WHERE r.company_code = ? AND r.role_code = ? AND d.active_yn = TRUE",
+            String.class, company, role);
+        return depts.isEmpty() ? Optional.empty() : Optional.of(depts.get(0));
+    }
+
+    /** 부서의 재직 부서장 (기안자 본인일 수 있다 — 호출자가 판단) */
+    private Optional<String> deptHead(String company, String deptId) {
+        List<String> heads = jdbc.queryForList(
+            "SELECT a.user_id FROM user_dept_assignments a JOIN erp_users u ON u.user_id = a.user_id " +
+            "WHERE a.company_code = ? AND a.dept_id = ? AND a.position_role = 'DEPT_HEAD' AND u.account_status = 'ACTIVE' " +
+            "AND " + VALID_ASSIGNMENT + " ORDER BY a.is_primary DESC, a.user_id ASC LIMIT 1",
+            String.class, company, deptId);
+        return heads.isEmpty() ? Optional.empty() : Optional.of(heads.get(0));
     }
 
     private Optional<String> findCompanyWide(String company, String drafter, String role) {
