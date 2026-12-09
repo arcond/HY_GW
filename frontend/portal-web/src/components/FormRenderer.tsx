@@ -1,17 +1,18 @@
 import React from "react";
 import { FormFieldDef, FormFieldValues, FormLayout, FormPermission } from "../context/GroupwareContext";
 import { FieldCtx, FormFieldsInput, FormFieldsView, fieldCell, fieldLabel } from "./FormFields";
+import { stageAccess } from "./designer/designerModel";
 
 /**
  * 기안 단계(DRAFT) 항목 권한: 역할 없는 DRAFT 규칙 중 가장 좁은 것 (hidden > readonly > editable), 규칙이 없으면 editable.
  * 화면 표시용일 뿐이고 서버가 같은 규칙으로 다시 강제한다 (고칠 수 없는 항목을 보내면 403).
  * shortcut: 역할(role) 붙은 DRAFT 규칙은 화면에서 따지지 않는다, 그런 양식이 생기면 서버가 판정한 값을 내려받아 쓴다.
  */
-const RANK = { editable: 0, readonly: 1, hidden: 2 } as const;
 export const draftAccess = (permissions: FormPermission[] | undefined, key: string): FormPermission["access"] =>
-  (permissions ?? [])
-    .filter((p) => p.stage === "DRAFT" && !p.role && p.fields.includes(key))
-    .reduce<FormPermission["access"]>((acc, p) => (RANK[p.access] > RANK[acc] ? p.access : acc), "editable");
+  stageAccess(permissions, key, "DRAFT");
+
+/** 디자이너 캔버스용: 칸마다 붙일 속성 (끌어 놓기·선택). part = 이름 칸 / 값 칸 / 줄 끝 빈 칸 */
+export type CellProps = (at: { r: number; c: number }, key: string | null, part: "label" | "value" | "empty") => React.TdHTMLAttributes<HTMLTableCellElement>;
 
 /** 기안자가 입력하는 항목 (필수 확인·상신 대상) */
 export const draftDefs = (defs: FormFieldDef[], permissions?: FormPermission[]) =>
@@ -33,7 +34,9 @@ export const FormRenderer: React.FC<{
   onChange?: (next: FormFieldValues) => void;
   editable?: string[];
   ctx?: FieldCtx;
-}> = ({ mode, defs, layout, permissions, values, onChange, editable, ctx = {} }) => {
+  /** 디자이너 캔버스만 쓴다 (없으면 기존 화면과 같다) */
+  cellProps?: CellProps;
+}> = ({ mode, defs, layout, permissions, values, onChange, editable, ctx = {}, cellProps }) => {
   const shown = mode === "edit" ? defs.filter((d) => draftAccess(permissions, d.key) !== "hidden") : defs;
   const canEdit = (key: string) => !!onChange && (mode === "edit" ? draftAccess(permissions, key) === "editable" : !!editable?.includes(key));
   const anyEditable = shown.some((d) => canEdit(d.key));
@@ -56,10 +59,12 @@ export const FormRenderer: React.FC<{
             <table className="form-fields form-layout-table">
               <tbody>
                 {sec.rows.map((row, ri) => {
+                  // 줄의 모든 항목이 이 사용자에게 숨김이면 빈 줄을 남기지 않는다 (일부만 숨김이면 자리를 지킨다)
+                  if (row.every((c) => !byKey.has(c.field))) return null;
                   const used = row.reduce((n, c) => n + Math.max(1, c.span ?? 1), 0);
                   return (
                     <tr key={ri}>
-                      {row.map((c) => {
+                      {row.map((c, ci) => {
                         const span = Math.max(1, c.span ?? 1);
                         const d = byKey.get(c.field);
                         // 이 사용자에게 숨김인 항목(서버가 정의째 뺌)은 빈 칸으로 자리만 지킨다
@@ -67,14 +72,14 @@ export const FormRenderer: React.FC<{
                         const edit = canEdit(d.key);
                         return (
                           <React.Fragment key={c.field}>
-                            <th>{fieldLabel(d, edit)}</th>
-                            <td colSpan={span * 2 - 1} style={{ whiteSpace: edit || d.type === "richtext" || d.type === "grid" ? undefined : "pre-wrap" }}>
+                            <th {...cellProps?.({ r: ri, c: ci }, d.key, "label")}>{fieldLabel(d, edit)}</th>
+                            <td {...cellProps?.({ r: ri, c: ci }, d.key, "value")} colSpan={span * 2 - 1} style={{ whiteSpace: edit || d.type === "richtext" || d.type === "grid" ? undefined : "pre-wrap" }}>
                               {fieldCell(d, values, edit ? onChange ?? null : null, ctx)}
                             </td>
                           </React.Fragment>
                         );
                       })}
-                      {used < columns && <td colSpan={(columns - used) * 2} />}
+                      {used < columns && <td {...cellProps?.({ r: ri, c: row.length }, null, "empty")} colSpan={(columns - used) * 2} />}
                     </tr>
                   );
                 })}

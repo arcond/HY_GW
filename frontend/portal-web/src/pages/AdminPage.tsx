@@ -1,8 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { ApprovalFormTemplate, CompanyCode, FormCategory, LineEntryType, OrgTree, RoleDeptMapping, SecurityLevel, TemplateStep, useGroupware } from "../context/GroupwareContext";
 import { memberLabel } from "../components/ApprovalLineDialog";
-import { FormVersionPanel } from "../components/FormVersionPanel";
-import { FormDesign,FormDesigner, designFromForm, designToPayload, emptyDesign } from "../components/FormDesigner";
+import { FormDesigner } from "../components/designer/FormDesigner";
 
 const ROLE_LABEL: Record<string, string> = { DEPT_HEAD: "기안자 부서장", ENTITY_HEAD: "법인장", GA_TEAM: "총무팀 (역할 매핑 부서장)" };
 const DEFAULT_STEPS: TemplateStep[] = [{ type: "APPROVAL", role: "DEPT_HEAD" }, { type: "APPROVAL", role: "ENTITY_HEAD" }];
@@ -56,13 +55,15 @@ const COMPANY_OPTIONS: [CompanyCode | "ALL", string][] = [
 /** 편집 중인 양식 (formId 가 null 이면 새 양식) */
 interface FormDraft {
   formId: number | null; companyCode: CompanyCode | "ALL"; formCode: string; formName: string;
-  workflowType: WorkflowType; minSecurityLevel: SecurityLevel; steps: TemplateStep[]; design: FormDesign;
+  workflowType: WorkflowType; minSecurityLevel: SecurityLevel; steps: TemplateStep[];
+  /** 분류 코드 (입력 항목 정의는 S03 디자이너가 버전 API 로 따로 저장한다) */
+  categoryCode: string;
   /** 결재 뒤 합의 허용 (예: 부서장 결재 → 총무팀 합의) */
   allowTrailingAgreement: boolean;
 }
 const newDraft = (): FormDraft => ({
   formId: null, companyCode: "ALL", formCode: "", formName: "", workflowType: "STANDARD", minSecurityLevel: "INTERNAL",
-  steps: DEFAULT_STEPS, design: emptyDesign(), allowTrailingAgreement: false,
+  steps: DEFAULT_STEPS, categoryCode: "", allowTrailingAgreement: false,
 });
 
 /** 결재양식 관리: 왼쪽 양식 목록에서 고르면 오른쪽에서 바로 보고 고친다 */
@@ -80,15 +81,17 @@ const FormsAdmin: React.FC = () => {
   /** 마지막으로 불러오거나 저장한 상태 (바뀐 게 있는지 비교용) */
   const [base, setBase] = useState("");
   const dirty = draft != null && JSON.stringify(draft) !== base;
-  const leaveOk = () => !dirty || confirm("저장하지 않은 변경이 있습니다. 버리고 이동할까요?");
-  const load = (d: FormDraft | null) => { setDraft(d); setBase(d ? JSON.stringify(d) : ""); setError(""); };
+  /** 디자이너의 저장 안 된 초안 변경 (양식을 옮길 때 함께 확인) */
+  const [designDirty, setDesignDirty] = useState(false);
+  const leaveOk = () => !(dirty || designDirty) || confirm("저장하지 않은 변경이 있습니다. 버리고 이동할까요?");
+  const load = (d: FormDraft | null) => { setDraft(d); setBase(d ? JSON.stringify(d) : ""); setError(""); setDesignDirty(false); };
 
   const open = (f: ApprovalFormTemplate) => {
     setNotice("");
     load({
       formId: f.formId, companyCode: f.companyCode, formCode: f.formCode, formName: f.formName,
       workflowType: f.workflowType, minSecurityLevel: f.minSecurityLevel, steps: f.defaultSteps,
-      design: designFromForm(f, categories.find((c) => c.categoryName === f.category)?.categoryCode ?? ""),
+      categoryCode: categories.find((c) => c.categoryName === f.category)?.categoryCode ?? "",
       allowTrailingAgreement: f.allowTrailingAgreement === true,
     });
   };
@@ -103,19 +106,20 @@ const FormsAdmin: React.FC = () => {
     if (!steps.some((st) => st.type === "APPROVAL")) { setError("기본 결재선에 결재 단계가 하나 이상 있어야 합니다."); return; }
     setSaving(true);
     try {
-      const payload = designToPayload(draft.design);
+      const category = draft.categoryCode ? { categoryCode: draft.categoryCode } : {};
       if (draft.formId == null) {
         await addApprovalForm({
-          ...payload, companyCode: draft.companyCode, formCode: draft.formCode.trim().toUpperCase(), formName: draft.formName.trim(),
-          category: categories.find((c) => c.categoryCode === draft.design.categoryCode)?.categoryName ?? "일반",
+          // 새 양식은 항목 없는 본문 입력 양식으로 만들고, 항목은 추가한 뒤 디자이너에서 새 버전으로 설계한다
+          ...category, schema: { fields: [] }, companyCode: draft.companyCode, formCode: draft.formCode.trim().toUpperCase(), formName: draft.formName.trim(),
+          category: categories.find((c) => c.categoryCode === draft.categoryCode)?.categoryName ?? "일반",
           workflowType: draft.workflowType, slaHours: SLA_HOURS[draft.workflowType], minSecurityLevel: draft.minSecurityLevel, defaultSteps: steps,
         });
         load(null);
         setNotice(`"${draft.formName.trim()}" 양식을 추가했습니다. 전자결재 > 새 결재 진행에서 바로 쓸 수 있습니다.`);
       } else {
-        // 항목을 모두 지우고 저장하면 항목 없는 자유 양식으로 돌아가므로 빈 schema 를 보낸다
+        // schema 를 보내지 않으면 서버가 정의·버전을 그대로 둔다. 입력 항목 정의는 디자이너의 버전 API 로만 바뀐다
         await updateApprovalForm(draft.formId, {
-          ...payload, schema: payload.schema ?? { fields: [] },
+          ...category,
           formName: draft.formName.trim(), workflowType: draft.workflowType, minSecurityLevel: draft.minSecurityLevel, defaultSteps: steps,
           allowTrailingAgreement: draft.allowTrailingAgreement,
         });
@@ -216,12 +220,20 @@ const FormsAdmin: React.FC = () => {
               )}
             </div>
             <div className="field">
-              <label>분류 · 입력 항목 (항목이 없으면 본문 입력 양식)</label>
-              <FormDesigner value={draft.design} onChange={(design) => set({ design })} categories={categories} />
+              <label htmlFor="af-cat">카테고리</label>
+              <select id="af-cat" value={draft.categoryCode} onChange={(e) => set({ categoryCode: e.target.value })}>
+                <option value="">(선택 안 함)</option>
+                {categories.map((c) => <option key={c.categoryCode} value={c.categoryCode}>{c.categoryName}</option>)}
+              </select>
             </div>
-            {draft.formId != null && <FormVersionPanel formId={draft.formId} />}
             {error && <div role="alert" className="designer-error">{error}</div>}
             <div style={{ marginTop: 10 }}>{actions}</div>
+            <div className="field" style={{ marginTop: 16 }}>
+              <label>입력 항목 설계 (항목이 없으면 본문 입력 양식)</label>
+              {current
+                ? <FormDesigner key={current.formId} form={current} onDirtyChange={setDesignDirty} />
+                : <p className="appr-side-empty">양식을 추가한 뒤 여기서 입력 항목을 설계할 수 있습니다.</p>}
+            </div>
           </>
         )}
       </div>

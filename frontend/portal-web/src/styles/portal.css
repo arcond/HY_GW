@@ -235,6 +235,8 @@ body {
 .form-section-title { margin: 0 0 4px; font-size: 13px; }
 .form-layout-table { table-layout: fixed; }
 .form-layout-table th { width: auto; }
+/* 고정 폭 표에서 좁은 칸의 선택·날짜 입력이 옆 칸으로 넘치지 않게 (기안 화면·디자이너 공통) */
+.form-layout-table td :is(select, input:not([type=checkbox]):not([type=radio])) { max-width: 100%; min-width: 0; box-sizing: border-box; }
 /* 인쇄: 문서 종이(appr-paper)만 A4 로. 가로 양식은 화면에서 @page 를 덮어쓴다 */
 @media print {
   @page { size: A4; margin: 12mm; }
@@ -250,11 +252,63 @@ body {
 .rte-content table, .rte-view table { border-collapse: collapse; }
 .rte-content th, .rte-content td, .rte-view th, .rte-view td { border: 1px solid #cbd5e1; padding: 4px 8px; min-width: 40px; }
 .rte-view blockquote, .rte-content blockquote { border-left: 3px solid #cbd5e1; margin: 6px 0; padding-left: 10px; }
-.designer-field { border: 1px solid #cbd5e1; border-radius: 6px; margin: 8px 0; padding: 8px; }
-.designer-row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; margin-bottom: 6px; }
-.designer-field textarea { width: 100%; }
-.designer-row textarea { flex: 1 1 200px; width: auto; }
-.designer-preview { margin-top: 12px; padding: 10px; border: 1px dashed #94a3b8; border-radius: 6px; }
+/* S03 양식 디자이너: 도구 막대 / 팔레트 · A4 캔버스 · 속성 패널 */
+.dz-toolbar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; padding: 6px 0 8px; border-bottom: 1px solid var(--border-color); margin-bottom: 8px; }
+.dz-toolbar-gap { flex: 0 0 8px; }
+.dz-body { display: grid; grid-template-columns: 140px minmax(0, 1fr) 300px; gap: 10px; align-items: start; }
+/* 디자이너 폭이 좁으면 캔버스가 눌리지 않도록 속성 패널을 아래로, 더 좁으면 팔레트도 위로 내린다 */
+.dz { container-type: inline-size; }
+@container (max-width: 900px) {
+  .dz-body { grid-template-columns: 140px minmax(0, 1fr); }
+  .dz-props { grid-column: 1 / -1; position: static; max-height: none; }
+}
+@container (max-width: 600px) {
+  .dz-body { grid-template-columns: minmax(0, 1fr); }
+  .dz-palette { position: static; max-height: none; }
+}
+.dz-pane-title { font-size: 12px; font-weight: 600; color: var(--text-secondary); margin-bottom: 6px; }
+.dz-palette, .dz-props { position: sticky; top: 8px; max-height: 80vh; overflow-y: auto; }
+.dz-palette-item { display: block; width: 100%; text-align: left; margin-bottom: 4px; padding: 5px 8px; font-size: 12.5px; border: 1px solid var(--border-color); border-radius: 6px; background: #fff; cursor: grab; }
+.dz-palette-item:disabled { cursor: not-allowed; opacity: 0.5; }
+.dz-hint { font-size: 11.5px; color: var(--text-muted); margin: 6px 0; }
+.dz-warn { font-size: 12.5px; color: var(--warning); margin: 4px 0; }
+.dz-canvas { min-width: 0; overflow-x: auto; }
+.dz-actions { display: flex; flex-wrap: wrap; gap: 4px; align-items: center; margin-bottom: 6px; font-size: 12.5px; }
+.dz-actions-name { font-weight: 600; margin-right: 4px; }
+.dz-actions-sep { margin: 0 2px 0 8px; color: var(--text-secondary); }
+/* 최소 폭보다 좁은 창에서는 칸이 겹치지 않고 .dz-canvas 가 가로 스크롤된다 */
+.dz-paper { background: #fff; border: 1px solid #cbd5e1; box-shadow: var(--shadow); padding: 20px 22px; max-width: 794px; min-width: 440px; min-height: 400px; }
+.dz-paper.dz-landscape { max-width: 1123px; }
+.dz-paper-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.dz-paper-title { margin: 0 0 8px; font-size: 18px; }
+.dz-approval-box { border-collapse: collapse; font-size: 11.5px; }
+.dz-approval-box th, .dz-approval-box td { border: 1px solid #94a3b8; min-width: 54px; padding: 2px 4px; text-align: center; }
+.dz-approval-box td { height: 40px; }
+.dz-docno { font-size: 12px; color: var(--text-secondary); margin-bottom: 8px; }
+.dz-section { margin-top: 10px; }
+.dz-section-bar { display: flex; gap: 4px; align-items: center; margin-bottom: 4px; }
+.dz-section-bar input { flex: 1; min-width: 0; }
+.dz-cell { cursor: pointer; }
+th.dz-cell[draggable="true"] { cursor: grab; }
+.dz-cell.dz-selected { outline: 2px solid var(--primary); outline-offset: -2px; }
+.dz-cell.dz-error { outline: 2px solid var(--danger); outline-offset: -2px; }
+.dz-empty { background: repeating-linear-gradient(45deg, #fff, #fff 6px, #f8fafc 6px, #f8fafc 12px); }
+.dz-over { background: #dbeafe !important; }
+.dz-drop-row { margin-top: 4px; padding: 6px; border: 1px dashed #94a3b8; border-radius: 6px; font-size: 11.5px; color: var(--text-muted); text-align: center; }
+.dz-notes { margin: 10px 0 0; padding-left: 18px; font-size: 12px; color: var(--text-secondary); }
+.dz-tabs { display: flex; gap: 4px; align-items: center; margin-bottom: 8px; }
+.dz-tabs [role="tab"] { border: 1px solid var(--border-color); background: #fff; border-radius: 6px; padding: 4px 10px; font-size: 12.5px; cursor: pointer; }
+.dz-tabs [role="tab"].active { background: var(--primary); border-color: var(--primary); color: #fff; }
+.dz-check { display: block; font-size: 12.5px; margin: 4px 0; }
+.dz-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 4px 0; font-size: 12.5px; }
+.dz-row input { min-width: 0; flex: 1 1 80px; }
+.dz-perm-table { font-size: 12px; }
+.dz-perm-table { width: 100%; table-layout: fixed; }
+.dz-perm-table th, .dz-perm-table td { padding: 3px 2px; text-align: center; }
+.dz-perm-table th:first-child { width: 42%; text-align: left; }
+.dz-perm-table tbody th { font-weight: 600; word-break: keep-all; }
+.dz-perm-default { display: block; font-weight: 400; color: var(--text-muted); font-size: 11px; }
+.dz-preview { width: min(1180px, 95vw); }
 .designer-error { color: #dc2626; font-size: 12.5px; margin-top: 6px; }
 .form-notes { margin: 8px 0 0; padding-left: 18px; font-size: 12px; color: var(--text-secondary); }
 
