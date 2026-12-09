@@ -89,14 +89,33 @@ export interface FormDesignPayload {
 export interface FormVersion {
   versionId: number; versionNo: number; status: "DRAFT" | "PUBLISHED" | "RETIRED";
   createdBy: string; createdAtUtc: string; publishedAtUtc: string | null; isCurrent: boolean; schemaJson: string;
+  /** S04: 버전이 만들어진 경로 (직접 설계 / v1→v2 자동 변환 / 구 HTML 가져오기)와 가져온 파일 이름 */
+  origin: "MANUAL" | "V1_UPGRADE" | "HTML_IMPORT"; sourceFileName: string | null;
 }
+
+/** S04 관리자 양식 목록 한 줄: 사용 중지 양식도 포함, 현재·초안 버전과 마지막 수정 정보 */
+export interface AdminFormRow extends ApprovalFormTemplate {
+  active: boolean; categoryCode: string;
+  currentVersionNo: number | null; draftVersionId: number | null; draftVersionNo: number | null;
+  /** 현재 게시 버전의 정의 형식 (1 또는 2). 게시 버전이 없으면 null */
+  currentSchemaVersion: number | null;
+  updatedBy: string; updatedAtUtc: string | null; docCount: number;
+}
+/** 구 양식 HTML 가져오기 결과 (파일마다). error 가 있으면 그 파일은 만들지 않았다 */
+export interface FormImportReport {
+  fileName: string; formName?: string; fieldCount?: number; warnings: string[];
+  formId?: number; formCode?: string; versionId?: number; error?: string;
+}
+/** v1→v2 일괄 변환 결과 (양식마다). skipped 가 있으면 건너뛴 이유 */
+export interface FormUpgradeReport { formId: number; formName?: string; versionId?: number; versionNo?: number; skipped?: string }
 
 /** 서버가 정하는 양식 정보 (관리자 양식 추가 요청에는 없다) */
 type FormSchemaKeys = "categorySort" | "retentionYears" | "fields" | "notes" | "schemaVersion" | "layout" | "permissions" | "currentVersionId";
 
 /** 후결(POST_APPROVAL)은 결재선 맨 끝, 최종 승인 뒤 확인만 한다 */
 export type LineEntryType = "APPROVAL" | "AGREEMENT" | "POST_APPROVAL";
-export interface TemplateStep { type: LineEntryType; role?: string; userId?: string }
+/** timeoutHours: 단계 처리 기한(1~720시간). 없으면 서버가 24시간으로 본다. 저장할 때 빠뜨리면 기존 값이 지워지므로 그대로 들고 다닌다 */
+export interface TemplateStep { type: LineEntryType; role?: string; userId?: string; timeoutHours?: number }
 /** 기안자가 정한 결재선 한 줄 (순서대로) */
 export interface LineEntry { type: LineEntryType; userId: string }
 export type AgreementMode = "SEQUENTIAL" | "PARALLEL";
@@ -386,7 +405,7 @@ interface GroupwareContextValue {
   addApprovalForm: (f: Omit<ApprovalFormTemplate, "formId" | FormSchemaKeys> & FormDesignPayload) => Promise<void>;
   loadFormCategories: () => Promise<FormCategory[]>;
   /** 관리자: 양식 이름·기본 결재선 등 수정. 서버가 거부하면 오류를 던진다 */
-  updateApprovalForm: (formId: number, patch: Partial<Pick<ApprovalFormTemplate, "formName" | "workflowType" | "minSecurityLevel" | "defaultSteps" | "allowTrailingAgreement">> & FormDesignPayload) => Promise<void>;
+  updateApprovalForm: (formId: number, patch: Partial<Pick<ApprovalFormTemplate, "formName" | "workflowType" | "minSecurityLevel" | "defaultSteps" | "allowTrailingAgreement">> & FormDesignPayload & { active?: boolean }) => Promise<void>;
   /** 관리자: 결재 역할 → 부서 매핑 (deptId 가 비면 삭제) */
   loadRoleDepts: () => Promise<RoleDeptMapping[]>;
   saveRoleDept: (roleCode: string, deptId: string) => Promise<void>;
@@ -419,6 +438,14 @@ interface GroupwareContextValue {
   updateFormVersion: (formId: number, versionId: number, schema: FormDesignPayload["schema"]) => Promise<void>;
   publishFormVersion: (formId: number, versionId: number) => Promise<void>;
   retireFormVersion: (formId: number, versionId: number) => Promise<void>;
+  /** S04 관리자 양식 목록 (사용 중지 포함). company: 법인 코드 또는 ALL, status: ACTIVE/INACTIVE */
+  loadAdminForms: (filter?: { company?: string; category?: string; status?: "ACTIVE" | "INACTIVE" }) => Promise<AdminFormRow[]>;
+  /** S04 복제: 새 양식은 사용 중지 상태로 만들어진다. targetCompany 없으면 현재 법인 */
+  cloneApprovalForm: (formId: number, req: { formCode: string; formName: string; targetCompany?: string }) => Promise<{ formId: number }>;
+  /** S04 구 양식 HTML 가져오기 (HTML 파일만, 파일당 1MB·20개). 파일마다 결과를 돌려준다 */
+  importLegacyForms: (files: File[], companyCode: string, categoryCode: string) => Promise<FormImportReport[]>;
+  /** S04 v1→v2 변환 초안 만들기. formIds 없으면 관리할 수 있는 전체 */
+  upgradeFormsToV2: (formIds?: number[]) => Promise<FormUpgradeReport[]>;
   loadApprovalComments: (docId: number) => Promise<ApprovalComment[]>;
   addApprovalComment: (docId: number, body: string) => Promise<ApprovalComment[]>;
   deleteApprovalComment: (commentId: number) => Promise<void>;
@@ -662,9 +689,27 @@ const parseSteps = (raw: unknown): TemplateStep[] => {
     return (Array.isArray(arr) ? arr : []).map((s: Record<string, unknown>) => ({
       type: (s.type === "AGREEMENT" ? "AGREEMENT" : "APPROVAL") as LineEntryType,
       ...(s.userId ? { userId: String(s.userId) } : { role: String(s.role || "DEPT_HEAD") }),
+      ...(typeof s.timeoutHours === "number" ? { timeoutHours: s.timeoutHours } : {}),
     }));
   } catch { return []; }
 };
+
+/** 양식 행(기안 목록·관리자 목록 공통) → 화면 양식 */
+const mapForm = (r: Record<string, unknown>): ApprovalFormTemplate => ({
+  formId: Number(r.form_id),
+  companyCode: String(r.company_code) as CompanyCode | "ALL",
+  formCode: String(r.form_code),
+  formName: String(r.form_name),
+  category: String(r.category_name || "일반"),
+  workflowType: (String(r.workflow_type) as "STANDARD" | "FAST_TRACK" | "CRITICAL") || "STANDARD",
+  slaHours: 24,
+  minSecurityLevel: (String(r.min_security_level) as SecurityLevel) || "INTERNAL",
+  defaultSteps: parseSteps(r.default_steps_json),
+  categorySort: Number(r.category_sort ?? 99),
+  allowTrailingAgreement: r.allow_trailing_agreement === true,
+  currentVersionId: r.current_version_id == null ? null : Number(r.current_version_id),
+  ...parseSchema(r.schema_json),
+});
 
 const COMPANY_TZ: Record<CompanyCode, string> = {
   KR: "Asia/Seoul",
@@ -754,21 +799,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
         api<Record<string, unknown>>("/approvals/signatures/me"),
       ]);
 
-      setForms(formRows.map((r) => ({
-        formId: Number(r.form_id),
-        companyCode: String(r.company_code) as CompanyCode | "ALL",
-        formCode: String(r.form_code),
-        formName: String(r.form_name),
-        category: String(r.category_name || "일반"),
-        workflowType: (String(r.workflow_type) as "STANDARD" | "FAST_TRACK" | "CRITICAL") || "STANDARD",
-        slaHours: 24,
-        minSecurityLevel: (String(r.min_security_level) as SecurityLevel) || "INTERNAL",
-        defaultSteps: parseSteps(r.default_steps_json),
-        categorySort: Number(r.category_sort ?? 99),
-        allowTrailingAgreement: r.allow_trailing_agreement === true,
-        currentVersionId: r.current_version_id == null ? null : Number(r.current_version_id),
-        ...parseSchema(r.schema_json),
-      })));
+      setForms(formRows.map(mapForm));
 
       setDocuments(docRows.map(mapDocument));
       setApprovalCounts(counts);
@@ -1064,6 +1095,8 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       status: String(v.status) as FormVersion["status"], createdBy: String(v.created_by ?? ""),
       createdAtUtc: String(v.created_at_utc ?? ""), publishedAtUtc: v.published_at_utc ? String(v.published_at_utc) : null,
       isCurrent: v.is_current === true, schemaJson: String(v.schema_json ?? "{}"),
+      origin: (v.origin === "V1_UPGRADE" || v.origin === "HTML_IMPORT" ? v.origin : "MANUAL") as FormVersion["origin"],
+      sourceFileName: v.source_file_name ? String(v.source_file_name) : null,
     })), [api]);
   const createFormVersion = async (formId: number, schema?: FormDesignPayload["schema"]) => {
     await api(`/admin/approval-forms/${formId}/versions`, { method: "POST", body: JSON.stringify(schema ? { schema } : {}) });
@@ -1079,6 +1112,49 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
   const retireFormVersion = async (formId: number, versionId: number) => {
     await api(`/admin/approval-forms/${formId}/versions/${versionId}/retire`, { method: "POST", body: "{}" });
   };
+
+  const loadAdminForms = useCallback(async (filter: { company?: string; category?: string; status?: "ACTIVE" | "INACTIVE" } = {}): Promise<AdminFormRow[]> => {
+    const params = new URLSearchParams();
+    if (filter.company) params.set("company", filter.company);
+    if (filter.category) params.set("category", filter.category);
+    if (filter.status) params.set("status", filter.status);
+    const q = params.toString();
+    return (await api<Record<string, unknown>[]>(`/admin/approval-forms${q ? `?${q}` : ""}`)).map((r) => ({
+      ...mapForm(r),
+      active: r.active === true, categoryCode: String(r.category_code ?? ""),
+      currentVersionNo: r.current_version_no == null ? null : Number(r.current_version_no),
+      draftVersionId: r.draft_version_id == null ? null : Number(r.draft_version_id),
+      draftVersionNo: r.draft_version_no == null ? null : Number(r.draft_version_no),
+      currentSchemaVersion: r.schema_version == null ? null : Number(r.schema_version),
+      updatedBy: String(r.updated_by ?? ""), updatedAtUtc: r.updated_at_utc ? String(r.updated_at_utc) : null,
+      docCount: Number(r.doc_count ?? 0),
+    }));
+  }, [api]);
+  const cloneApprovalForm: GroupwareContextValue["cloneApprovalForm"] = async (formId, req) => {
+    const out = await api<{ formId: number }>(`/admin/approval-forms/${formId}/clone`, { method: "POST", body: JSON.stringify(req) });
+    await refreshAll();
+    return out;
+  };
+  const importLegacyForms: GroupwareContextValue["importLegacyForms"] = async (files, companyCode, categoryCode) => {
+    const headers = requestHeaders("POST");
+    delete headers["Content-Type"]; // 멀티파트 boundary는 브라우저가 정한다
+    const form = new FormData();
+    files.forEach((f) => form.append("files", f));
+    form.append("companyCode", companyCode);
+    if (categoryCode) form.append("categoryCode", categoryCode);
+    const res = await fetch(`${BASE}bff/v1/admin/approval-forms/import`, { method: "POST", credentials: "same-origin", headers, body: form });
+    if (res.status === 401) { window.location.href = LOGIN_URL; throw new Error("로그인이 필요합니다."); }
+    if (!res.ok) {
+      const msg = await res.text();
+      let detail = "";
+      try { detail = String(JSON.parse(msg).detail ?? ""); } catch { /* JSON 이 아니면 원문 */ }
+      if (res.status === 413 && !detail) detail = "올린 파일이 너무 큽니다 (파일당 1MB, 한 번에 20개까지).";
+      throw new Error(detail || msg || `HTTP ${res.status}`);
+    }
+    return (await res.json()) as FormImportReport[];
+  };
+  const upgradeFormsToV2: GroupwareContextValue["upgradeFormsToV2"] = async (formIds) =>
+    api<FormUpgradeReport[]>("/admin/approval-forms/upgrade-v2", { method: "POST", body: JSON.stringify(formIds ? { formIds } : {}) });
 
   const loadRoleDepts = useCallback(async (): Promise<RoleDeptMapping[]> =>
     (await api<Record<string, unknown>[]>("/admin/approval-role-depts")).map((r) => ({
@@ -1224,6 +1300,7 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
       approvalCounts, loadApprovalBox, markReferenceRead, loadApprovalComments, addApprovalComment, deleteApprovalComment,
       loadApprovalHistory, withdrawDocument, redraftDocument, assignReceipt, completeReceipt, loadAgencies, createAgency, revokeAgency,
       loadRoleDepts, saveRoleDept, searchLookup, loadFormVersions, createFormVersion, updateFormVersion, publishFormVersion, retireFormVersion,
+      loadAdminForms, cloneApprovalForm, importLegacyForms, upgradeFormsToV2,
       boards, addBoard, recentPosts, recentPostsTotal, boardPage, loadBoardPosts, loadPostDetail, addPost, updatePost, deletePost,
       downloadAttachment, addComment,
       mails, sendMail,

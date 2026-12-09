@@ -794,6 +794,84 @@ class ApprovalLineEditorIT {
         assertThat(copy.get("retention_years").asInt()).isEqualTo(10);
     }
 
+    // ---------------------------------------------------------------- 19. S04 구 양식 가져오기·v1 변환·기본 결재선 기한
+
+    @Test @Order(19)
+    void 가져온_양식을_고쳐_게시하면_기안_결재가_되고_v1_변환은_옛_문서를_바꾸지_않는다() throws Exception {
+        byte[] html;
+        try (java.io.InputStream in = getClass().getResourceAsStream("/form-import/leave_basic.html")) {
+            html = in.readAllBytes();
+        }
+        JsonNode report = json(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart("/bff/v1/admin/approval-forms/import")
+            .file(new org.springframework.mock.web.MockMultipartFile("files", "leave_basic.html", "text/html", html))
+            .with(csrf()).with(adminKr()), 200);
+        long formId = report.get(0).get("formId").asLong();
+        long draftId = report.get(0).get("versionId").asLong();
+        String base = "/admin/approval-forms/" + formId + "/versions";
+
+        // 디자이너 수정(신청자 라벨) → 초안 저장 → 게시
+        JsonNode versions = json(get("/bff/v1" + base).with(adminKr()), 200);
+        assertThat(versions.get(0).get("origin").asText()).isEqualTo("HTML_IMPORT");
+        assertThat(versions.get(0).get("source_file_name").asText()).isEqualTo("leave_basic.html");
+        com.fasterxml.jackson.databind.node.ObjectNode schema =
+            (com.fasterxml.jackson.databind.node.ObjectNode) om.readTree(versions.get(0).get("schema_json").asText());
+        for (JsonNode f : schema.get("fields")) {
+            if ("applicant".equals(f.get("key").asText())) ((com.fasterxml.jackson.databind.node.ObjectNode) f).put("label", "신청자명");
+        }
+        json(putJson(base + "/" + draftId, Map.of("schema", schema)).with(adminKr()), 200);
+        json(postJson(base + "/" + draftId + "/publish", Map.of()).with(adminKr()), 200);
+
+        // 사용 전환 + 기본 결재선 처리 기한 12h. 이름만 다시 저장해도(기본 결재선 없이) 기한이 남는다
+        json(putJson("/admin/approval-forms/" + formId, Map.of("active", true,
+            "defaultSteps", List.of(Map.of("type", "APPROVAL", "role", "DEPT_HEAD", "timeoutHours", 12)))).with(adminKr()), 200);
+        json(putJson("/admin/approval-forms/" + formId, Map.of("formName", "가져온 휴가 신청서")).with(adminKr()), 200);
+        JsonNode row = null;
+        for (JsonNode f : json(get("/bff/v1/admin/approval-forms").with(adminKr()), 200)) if (f.get("form_id").asLong() == formId) row = f;
+        assertThat(row).isNotNull();
+        assertThat(row.get("active").asBoolean()).isTrue();
+        assertThat(om.readTree(row.get("default_steps_json").asText()).get(0).get("timeoutHours").asInt()).isEqualTo(12);
+        assertThat(row.get("schema_version").asInt()).isEqualTo(2);
+        assertThat(row.get("current_version_no").asInt()).isEqualTo(1);
+        assertThat(row.get("draft_version_id").isNull()).isTrue();
+        assertThat(row.get("updated_by").asText()).isEqualTo("admin.kr");
+
+        // 기안 → 결재 완료. 문서에는 고친 정의가 스냅샷된다
+        long docId = json(postJson("/approvals/documents", Map.of("formId", formId, "title", "s04-import",
+            "fields", Map.of("applicant", "홍길동", "leaveType", "연차"), "line", List.of(e("APPROVAL", "admin.kr")))).with(staffKr()), 200)
+            .get("docId").asLong();
+        decide(docId, "APPROVE", adminKr(), 200);
+        JsonNode done = myDoc(docId);
+        assertThat(done.get("status").asText()).isEqualTo("APPROVED");
+        assertThat(done.get("payload_json").asText()).contains("신청자명").contains("홍길동").contains("formSchemaVersion");
+
+        // v1 → v2: 초안으로만 만들고, 옛 문서는 그대로, 게시 뒤 새 문서부터 v2
+        long v1Form = json(postJson("/admin/approval-forms", Map.of("formCode", "KR_S04_V1", "formName", "S04 v1 양식",
+            "schema", Map.of("fields", List.of(Map.of("key", "memo", "label", "메모", "type", "text"))))).with(adminKr()), 200).get("formId").asLong();
+        long oldDoc = json(postJson("/approvals/documents", Map.of("formId", v1Form, "title", "s04-v1-old", "fields", Map.of("memo", "old"),
+            "line", List.of(e("APPROVAL", "admin.kr")))).with(staffKr()), 200).get("docId").asLong();
+        JsonNode up = json(postJson("/admin/approval-forms/upgrade-v2", Map.of("formIds", List.of(v1Form))).with(adminKr()), 200);
+        long v2 = up.get(0).get("versionId").asLong();
+        assertThat(up.get(0).get("versionNo").asInt()).isEqualTo(2);
+        assertThat(json(postJson("/admin/approval-forms/upgrade-v2", Map.of("formIds", List.of(v1Form))).with(adminKr()), 200)
+            .get(0).get("skipped").asText()).contains("초안");
+        json(postJson("/admin/approval-forms/" + v1Form + "/versions/" + v2 + "/publish", Map.of()).with(adminKr()), 200);
+        assertThat(myDoc(oldDoc).get("payload_json").asText()).doesNotContain("formSchemaVersion");
+        assertThat(fieldKeys(myDoc(oldDoc))).containsExactly("memo");
+        long newDoc = json(postJson("/approvals/documents", Map.of("formId", v1Form, "title", "s04-v1-new", "fields", Map.of("memo", "new"),
+            "line", List.of(e("APPROVAL", "admin.kr")))).with(staffKr()), 200).get("docId").asLong();
+        assertThat(myDoc(newDoc).get("payload_json").asText()).contains("formSchemaVersion");
+
+        // 일괄 변환: 이미 v2 인 양식은 건너뛰고 이유를 보고한다
+        boolean reported = false;
+        for (JsonNode r : json(postJson("/admin/approval-forms/upgrade-v2", Map.of()).with(adminKr()), 200)) {
+            if (r.get("formId").asLong() == v1Form) {
+                assertThat(r.get("skipped").asText()).contains("이미 v2");
+                reported = true;
+            }
+        }
+        assertThat(reported).isTrue();
+    }
+
     private String pdfText(long docId, RequestPostProcessor who) throws Exception {
         byte[] pdf = mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(internal(who)))
             .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();

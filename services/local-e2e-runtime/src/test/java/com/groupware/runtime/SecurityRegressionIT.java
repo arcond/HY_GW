@@ -1393,6 +1393,133 @@ class SecurityRegressionIT {
             .isEqualTo("true/5");
     }
 
+    // ---------------------------------------------------------------- S04 양식 관리·구 양식 HTML 가져오기
+
+    /** 직접 만든 샘플 양식 HTML (src/test/resources/form-import, 운영 양식 아님) */
+    private static byte[] importFixture(String name) throws java.io.IOException {
+        try (java.io.InputStream in = SecurityRegressionIT.class.getResourceAsStream("/form-import/" + name)) {
+            return in.readAllBytes();
+        }
+    }
+
+    private static MockMultipartFile htmlFile(String name, byte[] content) {
+        return new MockMultipartFile("files", name, "text/html", content);
+    }
+
+    private MockHttpServletRequestBuilder importReq(String companyCode, MockMultipartFile... files) {
+        org.springframework.test.web.servlet.request.MockMultipartHttpServletRequestBuilder b = multipart("/bff/v1/admin/approval-forms/import");
+        for (MockMultipartFile f : files) b.file(f);
+        if (companyCode != null) b.param("companyCode", companyCode);
+        return b.with(csrf());
+    }
+
+    private static int importedForms() throws SQLException {
+        return Integer.parseInt(dbString("SELECT COUNT(*) FROM approval_form_templates WHERE form_code LIKE 'IMP\\_%'"));
+    }
+
+    private static List<Long> formIds(JsonNode forms) {
+        List<Long> out = new java.util.ArrayList<>();
+        for (JsonNode f : forms) out.add(f.get("form_id").asLong());
+        return out;
+    }
+
+    @Test @Order(66)
+    void 양식_HTML_가져오기는_법인_관리자만_검증된_HTML만_받고_HTML_없는_사용_중지_초안으로_만든다() throws Exception {
+        RequestPostProcessor hrKr = user("staff.kr", "EMPLOYEE", "HR_ADMIN_KR");
+        RequestPostProcessor hrVn = user("staff.vn", "EMPLOYEE", "HR_ADMIN_VN");
+        byte[] leave = importFixture("leave_basic.html");
+        int before = importedForms();
+        String attachmentsBefore = dbString("SELECT COUNT(*) FROM approval_attachments");
+
+        // 관리자가 아니면 403, 전사(ALL) 대상은 SYSTEM_ADMIN 만, 다른 법인은 고를 수 없다
+        json(importReq(null, htmlFile("a.html", leave)).with(staffKr()), 403);
+        json(importReq("ALL", htmlFile("a.html", leave)).with(hrKr), 403);
+        json(importReq("VN", htmlFile("a.html", leave)).with(hrKr), 400);
+
+        // 파일 검증: 확장자·바이너리·크기·개수. 하나라도 거부되면 아무것도 만들지 않는다
+        json(importReq(null, htmlFile("a.html", leave), htmlFile("evil.exe", leave)).with(hrKr), 400);
+        json(importReq(null, htmlFile("a.svg", leave)).with(hrKr), 400);
+        json(importReq(null, htmlFile("a.html", "<html>\0</html>".getBytes(java.nio.charset.StandardCharsets.US_ASCII))).with(hrKr), 400);
+        byte[] big = new byte[1024 * 1024 + 1];
+        java.util.Arrays.fill(big, (byte) 'a');
+        json(importReq(null, htmlFile("big.html", big)).with(hrKr), 413);
+        MockMultipartFile[] many = new MockMultipartFile[21];
+        for (int i = 0; i < many.length; i++) many[i] = htmlFile("f" + i + ".html", leave);
+        json(importReq(null, many).with(hrKr), 400);
+        json(importReq(null).with(hrKr), 400);
+        assertThat(importedForms()).isEqualTo(before);
+
+        // 정상: 파일마다 사용 중지 양식 + HTML_IMPORT DRAFT. 저장된 정의에 HTML·스크립트·외부 주소 없음
+        JsonNode report = json(importReq(null, htmlFile("leave_basic.html", leave), htmlFile("grid.htm", importFixture("purchase_grid.html"))).with(hrKr), 200);
+        assertThat(report).hasSize(2);
+        JsonNode r0 = report.get(0);
+        assertThat(r0.has("error")).isFalse();
+        assertThat(r0.get("fieldCount").asInt()).isPositive();
+        assertThat(r0.get("warnings").toString()).contains("결재란");
+        long formId = r0.get("formId").asLong();
+        long versionId = r0.get("versionId").asLong();
+        assertThat(dbString("SELECT schema_json::text FROM approval_form_versions WHERE version_id = " + versionId))
+            .doesNotContain("<").doesNotContain("alert").doesNotContain("cookie").doesNotContain("example.invalid");
+        assertThat(dbString("SELECT status || '/' || origin || '/' || source_file_name FROM approval_form_versions WHERE version_id = " + versionId))
+            .isEqualTo("DRAFT/HTML_IMPORT/leave_basic.html");
+        assertThat(dbString("SELECT active_yn::text || '/' || company_code || '/' || COALESCE(current_version_id::text, 'none') " +
+            "FROM approval_form_templates WHERE form_id = " + formId)).isEqualTo("false/KR/none");
+        // 업로드 파일은 저장하지 않는다
+        assertThat(dbString("SELECT COUNT(*) FROM approval_attachments")).isEqualTo(attachmentsBefore);
+
+        // 게시 전에는 기안 목록에 없고, 기안·사용 전환도 안 된다
+        assertThat(formIds(json(get("/bff/v1/approvals/forms").with(staffKr()), 200))).doesNotContain(formId);
+        json(postJson("/approvals/documents", Map.of("formId", formId, "title", "imp", "saveAsDraft", true)).with(staffKr()), 400);
+        json(putJson("/admin/approval-forms/" + formId, Map.of("active", true)).with(hrKr), 409);
+
+        // 다른 법인 관리자는 존재도 모른다
+        json(get("/bff/v1/admin/approval-forms/" + formId + "/versions").with(hrVn), 404);
+        assertThat(formIds(json(get("/bff/v1/admin/approval-forms").with(hrVn), 200))).doesNotContain(formId);
+
+        // SYSTEM_ADMIN 은 전사(ALL) 양식으로 가져올 수 있다
+        JsonNode all = json(importReq("ALL", htmlFile("all.html", leave)).with(adminKr()), 200);
+        assertThat(dbString("SELECT company_code FROM approval_form_templates WHERE form_id = " + all.get(0).get("formId").asLong())).isEqualTo("ALL");
+    }
+
+    @Test @Order(67)
+    void 양식_관리_목록_복제_v2_변환은_관리_권한과_법인_범위를_지킨다() throws Exception {
+        RequestPostProcessor hrKr = user("staff.kr", "EMPLOYEE", "HR_ADMIN_KR");
+        RequestPostProcessor hrVn = user("staff.vn", "EMPLOYEE", "HR_ADMIN_VN");
+        long capexId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "CAPEX_APPROVAL"); // KR 양식
+        long leaveReqId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ"); // ALL 양식
+
+        // 목록: 관리자만, 현재 법인 + ALL, 사용 중지 양식 포함. 다른 법인 필터는 400
+        json(get("/bff/v1/admin/approval-forms").with(staffKr()), 403);
+        assertThat(formIds(json(get("/bff/v1/admin/approval-forms").with(hrKr), 200))).contains(capexId, leaveReqId);
+        assertThat(json(get("/bff/v1/admin/approval-forms").param("status", "INACTIVE").with(hrKr), 200).toString()).contains("IMP_");
+        assertThat(formIds(json(get("/bff/v1/admin/approval-forms").param("company", "ALL").with(hrKr), 200)))
+            .contains(leaveReqId).doesNotContain(capexId);
+        json(get("/bff/v1/admin/approval-forms").param("company", "VN").with(hrKr), 400);
+        json(get("/bff/v1/admin/approval-forms").param("status", "X").with(hrKr), 400);
+        assertThat(formIds(json(get("/bff/v1/admin/approval-forms").with(hrVn), 200))).doesNotContain(capexId);
+
+        // 복제: 대상은 현재 법인(관리자) 또는 ALL(SYSTEM_ADMIN). 다른 법인 양식은 보이지 않는다
+        JsonNode copy = json(postJson("/admin/approval-forms/" + leaveReqId + "/clone",
+            Map.of("formCode", "KR_LEAVE_COPY", "formName", "휴가 복사본")).with(hrKr), 200);
+        assertThat(copy.get("companyCode").asText()).isEqualTo("KR");
+        assertThat(copy.get("active").asBoolean()).isFalse();
+        json(postJson("/admin/approval-forms/" + leaveReqId + "/clone", Map.of("formCode", "KR_LEAVE_COPY", "formName", "x")).with(hrKr), 409);
+        json(postJson("/admin/approval-forms/" + capexId + "/clone", Map.of("formCode", "ALL_CAPEX", "formName", "x", "targetCompany", "ALL")).with(hrKr), 403);
+        json(postJson("/admin/approval-forms/" + capexId + "/clone", Map.of("formCode", "VN_CAPEX", "formName", "x", "targetCompany", "VN")).with(hrKr), 400);
+        json(postJson("/admin/approval-forms/" + capexId + "/clone", Map.of("formCode", "VN_CAPEX", "formName", "x")).with(hrVn), 404);
+        json(postJson("/admin/approval-forms/" + capexId + "/clone", Map.of("formCode", "bad code", "formName", "x")).with(hrKr), 400);
+
+        // v2 변환: 관리자 아님 403, 전사 양식은 SYSTEM_ADMIN 만(건너뛰기 보고), 다른 법인 양식은 찾을 수 없음
+        json(postJson("/admin/approval-forms/upgrade-v2", Map.of()).with(staffKr()), 403);
+        assertThat(json(postJson("/admin/approval-forms/upgrade-v2", Map.of("formIds", List.of(leaveReqId))).with(hrKr), 200)
+            .get(0).get("skipped").asText()).contains("권한");
+        assertThat(json(postJson("/admin/approval-forms/upgrade-v2", Map.of("formIds", List.of(capexId))).with(hrVn), 200)
+            .get(0).get("skipped").asText()).contains("찾을 수 없");
+        json(postJson("/admin/approval-forms/upgrade-v2", Map.of("formIds", "x")).with(hrKr), 400);
+        assertThat(dbString("SELECT COUNT(*) FROM approval_form_versions WHERE form_id IN (" + leaveReqId + ", " + capexId + ") AND origin = 'V1_UPGRADE'"))
+            .isEqualTo("0");
+    }
+
     // ---------------------------------------------------------------- 헬퍼
 
     private static Connection appConnection() throws SQLException {

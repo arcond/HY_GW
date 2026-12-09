@@ -72,6 +72,75 @@ public final class AttachmentValidator {
         return new Validated(name, ext, contentType);
     }
 
+    // ── 양식 HTML 가져오기 전용 검증 (S04) ──────────────────────────────
+    // 첨부 허용 목록(CONTENT_TYPES)에는 html 을 넣지 않는다. 이 경로는 파일을 저장·제공하지 않고
+    // 메모리에서 문자열로 읽어 변환한 뒤 버리므로, 브라우저가 HTML 로 해석할 일이 없다.
+
+    public static final int MAX_FORM_HTML_BYTES = 1024 * 1024; // 1MB
+    private static final java.util.regex.Pattern META_CHARSET =
+        java.util.regex.Pattern.compile("<meta[^>]+charset\\s*=\\s*[\"']?\\s*([a-zA-Z0-9_\\-]+)", java.util.regex.Pattern.CASE_INSENSITIVE);
+    private static final java.nio.charset.Charset MS949 = java.nio.charset.Charset.forName("x-windows-949");
+
+    /**
+     * 양식 HTML 파일 검증 + 디코드. 파일명 규칙은 첨부와 같고, 확장자는 .html/.htm, 1MB 이하, NUL 바이트 거부.
+     * 문자 인코딩: UTF-8 BOM → meta charset(euc-kr·ks_c_5601·cp949 면 MS949) → 엄격한 UTF-8 → 엄격한 MS949, 모두 실패하면 400.
+     */
+    public static String validateFormHtml(String originalFilename, byte[] content) {
+        if (content == null || content.length == 0) {
+            throw bad("업로드할 파일이 비어 있습니다.");
+        }
+        if (content.length > MAX_FORM_HTML_BYTES) {
+            throw new ResponseStatusException(HttpStatus.PAYLOAD_TOO_LARGE, "양식 HTML 파일은 1MB 이하만 올릴 수 있습니다.");
+        }
+        String name = originalFilename == null ? "" : originalFilename.strip();
+        if (name.isEmpty() || name.length() > MAX_NAME_LENGTH
+            || name.contains("..") || name.contains("/") || name.contains("\\")
+            || name.chars().anyMatch(ch -> ch < 0x20 || ch == 0x7F)) {
+            throw bad("허용되지 않은 파일명입니다.");
+        }
+        int dot = name.lastIndexOf('.');
+        String ext = dot > 0 ? name.substring(dot + 1).toLowerCase(Locale.ROOT) : "";
+        if (!"html".equals(ext) && !"htm".equals(ext)) {
+            throw bad("양식 가져오기는 .html/.htm 파일만 받습니다: " + (ext.isEmpty() ? "(확장자 없음)" : ext));
+        }
+        if (containsNul(content, content.length)) {
+            throw bad("텍스트 HTML 파일이 아닙니다 (바이너리 내용).");
+        }
+        String text = decodeHtml(content);
+        if (text == null) {
+            throw bad("파일 문자 인코딩을 읽을 수 없습니다 (UTF-8 또는 EUC-KR만 지원).");
+        }
+        return text;
+    }
+
+    private static String decodeHtml(byte[] c) {
+        if (startsWith(c, new byte[] {(byte) 0xEF, (byte) 0xBB, (byte) 0xBF})) {
+            return strictDecode(Arrays.copyOfRange(c, 3, c.length), StandardCharsets.UTF_8);
+        }
+        // meta 선언은 앞부분 ASCII 로만 찾는다 (선언이 없으면 UTF-8 먼저)
+        String head = new String(c, 0, Math.min(c.length, 4096), StandardCharsets.US_ASCII);
+        java.util.regex.Matcher m = META_CHARSET.matcher(head);
+        if (m.find()) {
+            String cs = m.group(1).toLowerCase(Locale.ROOT);
+            if (cs.equals("euc-kr") || cs.equals("euckr") || cs.startsWith("ks_c_5601") || cs.equals("cp949") || cs.equals("ms949") || cs.equals("x-windows-949")) {
+                return strictDecode(c, MS949);
+            }
+        }
+        String utf8 = strictDecode(c, StandardCharsets.UTF_8);
+        return utf8 != null ? utf8 : strictDecode(c, MS949);
+    }
+
+    private static String strictDecode(byte[] c, java.nio.charset.Charset cs) {
+        try {
+            return cs.newDecoder()
+                .onMalformedInput(java.nio.charset.CodingErrorAction.REPORT)
+                .onUnmappableCharacter(java.nio.charset.CodingErrorAction.REPORT)
+                .decode(java.nio.ByteBuffer.wrap(c)).toString();
+        } catch (java.nio.charset.CharacterCodingException e) {
+            return null;
+        }
+    }
+
     private static boolean signatureMatches(String ext, byte[] c) {
         return switch (ext) {
             case "pdf" -> startsWith(c, PDF);

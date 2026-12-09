@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<!-- 테스트 전용 샘플 양식 (직접 작성, 운영 양식 아님): 라벨·입력 표, 결재란, 스크립트·이벤트·외부 리소스, 편집기 iframe -->
+<html>
+<head>
+  <meta charset="utf-8">
+  <title>휴가 신청서 (샘플)</title>
+  <style>td { border: 1px solid #000 }</style>
+  <link rel="stylesheet" href="https://example.invalid/legacy.css">
+  <script src="https://example.invalid/legacy.js"></script>
+  <script>function check(){ alert('stolen ' + document.cookie); }</script>
+</head>
+<body onload="check()">
+  <h1>휴가 신청서 (샘플)</h1>
+  <table class="approval-box">
+    <tr><th rowspan="2">결재</th><th>담당</th><th>팀장</th><th>대표</th></tr>
+    <tr><td>&nbsp;</td><td>&nbsp;</td><td>&nbsp;</td></tr>
+  </table>
+  <p>아래 항목을 모두 적어 주세요. <img src="https://example.invalid/track.gif" onerror="alert(1)"></p>
+  <table class="form">
+    <caption>신청 내용</caption>
+    <tr>
+      <th>* 신청자 :</th><td><input type="text" name="applicant" placeholder="이름" required onfocus="alert(2)"></td>
+      <th>휴가 종류</th>
+      <td><select name="leaveType"><option value="">선택</option><option>연차</option><option>반차</option><option>연차</option></select></td>
+    </tr>
+    <tr>
+      <th>휴가 기간</th>
+      <td colspan="3"><input type="text" name="startDate" class="datepicker"> ~ <input type="text" name="endDate" class="datepicker"></td>
+    </tr>
+    <tr>
+      <th>사유</th><td colspan="3"><textarea name="reason" onclick="alert(3)">&lt;b&gt;기본값&lt;/b&gt;</textarea></td>
+    </tr>
+    <tr>
+      <th>내용</th><td colspan="3"><iframe src="https://example.invalid/editor.html" name="editor"></iframe></td>
+    </tr>
+    <tr>
+      <td colspan="4"><input type="hidden" name="docId" value="123"><button onclick="submitForm()">저장</button></td>
+    </tr>
+  </table>
+</body>
+</html>

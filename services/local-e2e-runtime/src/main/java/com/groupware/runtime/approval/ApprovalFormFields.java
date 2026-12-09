@@ -26,7 +26,7 @@ import com.fasterxml.jackson.databind.node.ObjectNode;
  * - 필수 여부는 상신 때만 본다 (임시 저장은 일부만 채워도 된다).
  * - dateRange 의 사용일수는 서버가 계산한다 (클라이언트 값은 무시).
  */
-final class ApprovalFormFields {
+public final class ApprovalFormFields {
 
     private static final int TEXT_MAX = 200;
     private static final int TEXTAREA_MAX = 4000;
@@ -282,7 +282,7 @@ final class ApprovalFormFields {
      * 관리자가 보낸 양식 정의(schema)를 검증·정규화한다. 허용 범위를 벗어나면 400.
      * 최상위는 retentionYears·notes·fields 만 허용한다.
      */
-    static ObjectNode validateDefinitions(JsonNode schema) {
+    public static ObjectNode validateDefinitions(JsonNode schema) {
         if (schema == null || !schema.isObject()) throw bad("양식 정의 형식이 올바르지 않습니다.");
         schema.fieldNames().forEachRemaining(n -> {
             if (!SCHEMA_KEYS.contains(n)) throw bad("양식 정의에 허용되지 않는 항목이 있습니다: " + n);

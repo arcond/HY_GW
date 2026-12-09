@@ -127,6 +127,8 @@ export const ApprovalPage: React.FC = () => {
   const [lineValue, setLineValue] = useState<ApprovalLineValue>(EMPTY_LINE);
   /** 지금 결재선이 어느 양식의 기본값에서 왔는지 (다른 양식을 고르면 그 양식 기본값으로 바꾼다) */
   const [lineFormId, setLineFormId] = useState<number | null>(null);
+  /** S04 보완 C: 기본 결재선을 못 풀었을 때 서버 사유 (예: 총무팀 역할 매핑 없음 422) */
+  const [lineError, setLineError] = useState("");
   const [lineDialogOpen, setLineDialogOpen] = useState(false);
   const [urgent, setUrgent] = useState(false);
   /** S03.1 문서정보: 공개여부·보존연한(null = 양식 기본값). 상신 뒤에는 서버가 변경을 막는다 */
@@ -161,9 +163,13 @@ export const ApprovalPage: React.FC = () => {
   useEffect(() => {
     if (subTab !== "draft" || selectedFormId == null || lineFormId === selectedFormId) return;
     setLineFormId(selectedFormId);
+    setLineError("");
     loadDefaultLine(selectedFormId)
       .then((line) => setLineValue((v) => ({ ...v, line })))
-      .catch(() => setLineValue((v) => ({ ...v, line: [] })));
+      .catch((e) => {
+        setLineValue((v) => ({ ...v, line: [] }));
+        setLineError(e instanceof Error ? e.message : String(e));
+      });
   }, [subTab, selectedFormId, lineFormId, loadDefaultLine]);
 
   const selectedDoc = boxDocs.find((d) => d.docId === selectedDocId) ?? null;
@@ -971,7 +977,12 @@ export const ApprovalPage: React.FC = () => {
                       </li>
                     ))}
                   </ol>
-                  {lineValue.line.length === 0 && <p className="appr-side-empty">결재선이 없습니다. 「결재선 편집」으로 지정하세요.</p>}
+                  {lineValue.line.length === 0 && lineError && (
+                    <p role="alert" className="appr-side-empty" style={{ color: "#b45309" }}>
+                      기본 결재선을 불러오지 못했습니다: {lineError} 「결재선 편집」으로 직접 지정하거나 관리자에게 문의하세요.
+                    </p>
+                  )}
+                  {lineValue.line.length === 0 && !lineError && <p className="appr-side-empty">결재선이 없습니다. 「결재선 편집」으로 지정하세요.</p>}
                   {(lineValue.deptReferenceIds.length > 0 || lineValue.receiverDeptIds.length > 0) && (
                     <div className="appr-side-extra">
                       {lineValue.deptReferenceIds.length > 0 && <div><b>부서 참조:</b> {lineValue.deptReferenceIds.map((id) => deptName(org, id)).join(", ")}</div>}

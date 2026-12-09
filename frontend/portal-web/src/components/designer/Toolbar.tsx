@@ -26,6 +26,9 @@ export const Toolbar: React.FC<{
           ))}
         </select>
       )}
+      {/* S04: 자동으로 만들어진 버전은 출처를 보여 준다 (게시 전 검토용) */}
+      {v?.origin === "HTML_IMPORT" && <span className="badge badge-blue" title={v.sourceFileName ?? undefined}>구 양식 가져옴{v.sourceFileName ? ` · ${v.sourceFileName}` : ""}</span>}
+      {v?.origin === "V1_UPGRADE" && <span className="badge badge-blue">v1→v2 자동 변환</span>}
       {v && !isDraft && <span className="badge badge-slate">읽기 전용</span>}
       {p.dirty && <span className="badge badge-amber">저장 안 됨</span>}
       <span className="dz-toolbar-gap" />

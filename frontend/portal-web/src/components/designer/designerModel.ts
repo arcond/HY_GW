@@ -319,6 +319,10 @@ export const validate = (s: Schema): Problem[] => {
     if (!f.label.trim()) out.push({ key: f.key, message: `${f.key}: 항목 이름을 입력하세요.` });
     if (f.type === "select" && !(f.options ?? []).some((o) => o.trim())) out.push({ key: f.key, message: `${f.label}: 선택지를 하나 이상 입력하세요.` });
     if (f.type === "grid" && !((f.columns ?? []).length >= 1 && (f.columns ?? []).length <= 6)) out.push({ key: f.key, message: `${f.label}: 표의 열은 1~6개여야 합니다.` });
+    // 표의 선택 열은 선택지가 있어야 한다 (서버 ApprovalFormFields 와 같은 규칙)
+    if (f.type === "grid" && (f.columns ?? []).some((c) => typeof c !== "string" && c.type === "select" && !(c.options ?? []).some((o) => o.trim()))) {
+      out.push({ key: f.key, message: `${f.label}: 선택 열에 선택지를 하나 이상 입력하세요.` });
+    }
     if (f.type === "number" && f.min != null && f.max != null && f.min > f.max) out.push({ key: f.key, message: `${f.label}: 최솟값이 최댓값보다 큽니다.` });
   }
   const placed = new Map<string, number>();

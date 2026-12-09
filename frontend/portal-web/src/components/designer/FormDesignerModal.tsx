@@ -9,7 +9,9 @@ const DEFAULT_STEPS: TemplateStep[] = [{ type: "APPROVAL", role: "DEPT_HEAD" }, 
 /** 양식 기본 결재선 편집: 단계마다 결재/합의 + 역할 또는 특정인. 특정인은 법인 양식에서만 (ALL 양식은 법인마다 사람이 달라서) */
 const TemplateStepsEditor: React.FC<{ steps: TemplateStep[]; onChange: (s: TemplateStep[]) => void; allowPerson: boolean; org: OrgTree | null }> =
   ({ steps, onChange, allowPerson, org }) => {
-    const set = (i: number, st: TemplateStep) => onChange(steps.map((x, j) => (j === i ? st : x)));
+    // 결재 유형·지정 방식·사람을 바꿔도 그 단계의 처리 기한(timeoutHours)은 그대로 둔다 (S04 보완 A)
+    const set = (i: number, st: TemplateStep) =>
+      onChange(steps.map((x, j) => (j === i ? (x.timeoutHours !== undefined ? { ...st, timeoutHours: x.timeoutHours } : st) : x)));
     const people = (org?.members ?? []).filter((m, i, arr) => arr.findIndex((x) => x.userId === m.userId) === i);
     return (
       <div>
@@ -35,6 +37,17 @@ const TemplateStepsEditor: React.FC<{ steps: TemplateStep[]; onChange: (s: Templ
                 {st.role && !ROLE_LABEL[st.role] && <option value={st.role}>{st.role}</option>}
               </select>
             )}
+            <label style={{ fontSize: 12.5, whiteSpace: "nowrap" }}>
+              기한{" "}
+              <input type="number" min={1} max={720} step={1} style={{ width: 64 }} aria-label={`${i + 1}단계 처리 기한(시간)`}
+                placeholder="24" value={st.timeoutHours ?? ""}
+                onChange={(e) => {
+                  // 비우면 서버 기본(24시간). 범위(1~720)는 서버가 다시 맞춘다
+                  const n = e.target.value === "" ? undefined : Math.round(Number(e.target.value));
+                  const { timeoutHours: _drop, ...rest } = st; // eslint-disable-line @typescript-eslint/no-unused-vars
+                  onChange(steps.map((x, j) => (j === i ? (n === undefined || Number.isNaN(n) ? rest : { ...rest, timeoutHours: n }) : x)));
+                }} />시간
+            </label>
             <button type="button" className="btn btn-sm" aria-label="삭제" disabled={steps.length <= 1}
               onClick={() => onChange(steps.filter((_, j) => j !== i))}>✕</button>
           </div>

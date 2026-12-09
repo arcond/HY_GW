@@ -1,0 +1,35 @@
+<!DOCTYPE html>
+<!-- 테스트 전용 샘플 양식 (직접 작성, 운영 양식 아님): radio·checkbox, 한글 name, 라벨 없는 칸, 안쪽 표, 지원 안 하는 type -->
+<html>
+<head><meta charset="utf-8"><title>출장 신청서 (샘플)</title></head>
+<body>
+  <table>
+    <tr>
+      <td>출장 구분</td>
+      <td><input type="radio" name="tripType" id="t1" value="D"><label for="t1">국내</label>
+          <input type="radio" name="tripType" id="t2" value="O"><label for="t2">해외</label></td>
+    </tr>
+    <tr>
+      <td>법인카드 사용</td><td><input type="checkbox" name="useCard"></td>
+    </tr>
+    <tr>
+      <td>목적지</td><td><input type="text" name="목적지"></td>
+    </tr>
+    <tr>
+      <td><input type="text" name="noLabel"></td>
+    </tr>
+    <tr>
+      <td>세부 일정</td>
+      <td>
+        <table>
+          <tr><td>출발 시각</td><td><input type="time" name="departAt"></td></tr>
+        </table>
+      </td>
+    </tr>
+    <tr>
+      <td>표시 색</td><td><input type="color" name="color"></td>
+    </tr>
+  </table>
+  <div contenteditable="true">여기에 본문을 쓰세요</div>
+</body>
+</html>
