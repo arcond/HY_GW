@@ -746,6 +746,54 @@ class ApprovalLineEditorIT {
         assertThat(pdfText(newDoc, staffKr())).contains("메모", "new").doesNotContain("총무팀 확인").doesNotContain("확인함");
     }
 
+    // ---------------------------------------------------------------- 18. S03.1 문서정보(공개여부·보존연한)·새 양식 한 번에 만들기
+
+    @Test @Order(18)
+    void 문서정보는_임시저장_상신_재기안으로_이어지고_보존연한은_양식_기본값을_따른다() throws Exception {
+        // 디자이너 모달의 새 양식 저장: 정보·정의·결재 뒤 합의 허용을 한 번에 보낸다 (v1 게시)
+        Map<String, Object> form = new LinkedHashMap<>(Map.of("formCode", "KR_S031_FORM", "formName", "S03.1 양식",
+            "schema", Map.of("retentionYears", 5, "fields", List.of(Map.of("key", "memo", "label", "메모", "type", "text")))));
+        form.put("allowTrailingAgreement", true);
+        JsonNode created = json(postJson("/admin/approval-forms", form).with(adminKr()), 200);
+        assertThat(created.get("allowTrailingAgreement").asBoolean()).isTrue();
+        long formId = created.get("formId").asLong();
+        JsonNode listed = null;
+        for (JsonNode f : json(get("/bff/v1/approvals/forms").with(staffKr()), 200)) if (f.get("form_id").asLong() == formId) listed = f;
+        assertThat(listed).isNotNull();
+        assertThat(listed.get("allow_trailing_agreement").asBoolean()).isTrue();
+
+        // 임시 저장: 보존연한을 비우면 양식 기본값(5년)이 적용된다
+        Map<String, Object> body = new LinkedHashMap<>(Map.of("formId", formId, "title", "s031-meta", "fields", Map.of("memo", "m"),
+            "line", List.of(e("APPROVAL", "admin.kr")), "saveAsDraft", true, "isPublic", true));
+        long docId = json(postJson("/approvals/documents", body).with(staffKr()), 200).get("docId").asLong();
+        JsonNode temp = findDoc(box("TEMP", staffKr()), docId);
+        assertThat(temp.get("is_public").asBoolean()).isTrue();
+        assertThat(temp.get("retention_years").isNull()).isTrue();
+        assertThat(temp.get("effective_retention_years").asInt()).isEqualTo(5);
+
+        // 허용 목록 밖(7년)·문자열은 400
+        body.put("retentionYears", 7);
+        json(putJson("/approvals/documents/" + docId, body).with(staffKr()), 400);
+        body.put("retentionYears", "10");
+        json(putJson("/approvals/documents/" + docId, body).with(staffKr()), 400);
+
+        // 상신: 문서 값(10년)이 양식 기본값보다 먼저다
+        body.put("retentionYears", 10);
+        body.put("saveAsDraft", false);
+        json(putJson("/approvals/documents/" + docId, body).with(staffKr()), 200);
+        JsonNode sent = myDoc(docId);
+        assertThat(sent.get("is_public").asBoolean()).isTrue();
+        assertThat(sent.get("retention_years").asInt()).isEqualTo(10);
+        assertThat(sent.get("effective_retention_years").asInt()).isEqualTo(10);
+
+        // 완료 뒤 재기안: 문서정보를 그대로 이어받는다
+        decide(docId, "APPROVE", adminKr(), 200);
+        long redraft = json(postJson("/approvals/documents/" + docId + "/redraft", Map.of()).with(staffKr()), 200).get("docId").asLong();
+        JsonNode copy = findDoc(box("TEMP", staffKr()), redraft);
+        assertThat(copy.get("is_public").asBoolean()).isTrue();
+        assertThat(copy.get("retention_years").asInt()).isEqualTo(10);
+    }
+
     private String pdfText(long docId, RequestPostProcessor who) throws Exception {
         byte[] pdf = mvc.perform(get("/bff/v1/approvals/documents/" + docId + "/pdf").with(internal(who)))
             .andExpect(status().isOk()).andReturn().getResponse().getContentAsByteArray();

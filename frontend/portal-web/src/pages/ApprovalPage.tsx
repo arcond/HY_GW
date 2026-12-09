@@ -8,8 +8,23 @@ import { DocumentHistoryTab } from "../components/DocumentHistoryTab";
 import { AgencySettings } from "../components/AgencySettings";
 import { missingRequired } from "../components/FormFields";
 import { FormRenderer, draftDefs } from "../components/FormRenderer";
+import { DocInfoPanel, retentionLabel } from "../components/DocInfoPanel";
 
 const SEC_ORDER: SecurityLevel[] = ["PUBLIC", "INTERNAL", "CONFIDENTIAL"];
+
+/** 기안 도구 막대 아이콘 (선 아이콘, 글자색을 따른다) */
+const TOOL_ICON: Record<string, string> = {
+  submit: "M4 20h4L19 9l-4-4L4 16v4zM13.5 6.5l4 4",
+  save: "M12 4v10m0 0-4-4m4 4 4-4M5 15v4h14v-4",
+  preview: "M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12zm10 3a3 3 0 1 0 0-6 3 3 0 0 0 0 6z",
+  cancel: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM9 9l6 6m0-6-6 6",
+  info: "M12 21a9 9 0 1 0 0-18 9 9 0 0 0 0 18zM12 8v5m0 3v.01",
+};
+const ToolIcon: React.FC<{ name: string }> = ({ name }) => (
+  <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <path d={TOOL_ICON[name]} />
+  </svg>
+);
 
 /** 왼쪽 문서함 메뉴 (운영 그룹웨어의 결재하기·개인 문서함·부서 문서함 구성). unread = 내가 아직 안 읽은 참조/열람만 */
 type NavItem = { box: ApprovalBox; label: string; unread?: boolean };
@@ -100,6 +115,7 @@ export const ApprovalPage: React.FC = () => {
   const [selectedFormId, setSelectedFormId] = useState<number | null>(null);
   const selectedForm = availableForms.find((f) => f.formId === selectedFormId) ?? null;
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [fieldValues, setFieldValues] = useState<FormFieldValues>({});
   const [submitOpen, setSubmitOpen] = useState(false);
   const [opinion, setOpinion] = useState("");
@@ -113,6 +129,10 @@ export const ApprovalPage: React.FC = () => {
   const [lineFormId, setLineFormId] = useState<number | null>(null);
   const [lineDialogOpen, setLineDialogOpen] = useState(false);
   const [urgent, setUrgent] = useState(false);
+  /** S03.1 문서정보: 공개여부·보존연한(null = 양식 기본값). 상신 뒤에는 서버가 변경을 막는다 */
+  const [docMeta, setDocMeta] = useState<{ isPublic: boolean; retentionYears: number | null }>({ isPublic: false, retentionYears: null });
+  /** 기안 화면 우측 사이드바 탭 */
+  const [composeTab, setComposeTab] = useState<"line" | "info">("line");
   /** 임시 저장 문서를 이어서 작성 중이면 그 docId (저장·상신이 PUT 으로 간다) */
   const [editingDocId, setEditingDocId] = useState<number | null>(null);
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
@@ -185,17 +205,33 @@ export const ApprovalPage: React.FC = () => {
     setLineValue(EMPTY_LINE);
     setLineFormId(null);
     setUrgent(false);
+    setDocMeta({ isPublic: false, retentionYears: null });
+    setComposeTab("line");
     setPendingFiles([]);
     setExistingFiles([]);
     setFieldValues({});
     setOpinion("");
+    setDraftSec("INTERNAL");
     setSelectedFormId(null);
   };
 
-  /** "새 결재 진행": 쓰던 문서가 없으면 양식 선택 창부터 */
+  /** 작성 중인 내용이 있는지 (버리기 전에 확인한다) */
+  const composeDirty = editingDocId != null || !!draftTitle.trim() || !!draftContent.trim()
+    || Object.keys(fieldValues).length > 0 || pendingFiles.length > 0;
+
+  /** "새 결재 진행": 매번 빈 문서에서 양식 선택 창부터. 쓰던 내용이 있으면 버릴지 묻고, 아니면 그 문서로 돌아간다 */
   const startNewDraft = () => {
     setSubTab("draft");
-    if (selectedFormId == null) setPickerOpen(true);
+    if (composeDirty && !window.confirm("작성 중인 내용을 버리고 새 결재를 시작할까요?")) return;
+    resetCompose();
+    setPickerOpen(true);
+  };
+
+  /** 도구 막대 「취소」: 작성 중인 내용을 버리고 문서함으로 (서버에 저장된 임시 저장본은 그대로 남는다) */
+  const cancelCompose = () => {
+    if (composeDirty && !window.confirm("작성 중인 내용을 버리고 나갈까요? (임시 저장한 문서는 임시 저장함에 남습니다)")) return;
+    resetCompose();
+    setSubTab("inbox");
   };
 
   const pickForm = (formId: number) => {
@@ -230,6 +266,8 @@ export const ApprovalPage: React.FC = () => {
       opinion: saveAsDraft ? "" : opinion,
       securityLevel: draftSec,
       urgent,
+      isPublic: docMeta.isPublic,
+      retentionYears: docMeta.retentionYears,
       line: lineValue.line,
       agreementMode: lineValue.agreementMode,
       referenceUserIds: lineValue.referenceIds,
@@ -282,6 +320,7 @@ export const ApprovalPage: React.FC = () => {
     setFieldValues(d.fields);
     setDraftSec(d.securityLevel);
     setUrgent(d.urgent);
+    setDocMeta({ isPublic: d.isPublic, retentionYears: d.retentionYears });
     // 결재선이 저장돼 있으면 그대로, 옛 임시 저장본(합의자만 저장)이면 양식 기본값을 다시 불러온다
     setLineValue({
       line: d.draftLine?.line ?? [],
@@ -816,11 +855,14 @@ export const ApprovalPage: React.FC = () => {
                         ))}
                       </ol>
                     ) : (
-                      <dl className="submit-dialog">
-                        <dt>문서번호</dt><dd>{selectedDoc.docNo ?? "-"}</dd>
+                      <DocInfoPanel readOnly docNo={selectedDoc.docNo} deptName={selectedDoc.deptName}
+                        value={{ securityLevel: selectedDoc.securityLevel, isPublic: selectedDoc.isPublic, retentionYears: selectedDoc.retentionYears, urgent: selectedDoc.urgent }}
+                        formRetentionYears={selectedDoc.effectiveRetentionYears}
+                        references={referenceSteps.filter((x) => x.stepType !== "VIEWER")
+                          .map((x) => (x.stepType === "DEPT_REFERENCE" ? `${x.targetDeptName ?? x.targetDeptId ?? ""} (부서)` : `${x.approverName} ${x.approverTitle}`.trim()))}
+                        viewers={referenceSteps.filter((x) => x.stepType === "VIEWER").map((x) => `${x.approverName} ${x.approverTitle}`.trim())}>
+                        <dt>적용 보존연한</dt><dd>{retentionLabel(selectedDoc.effectiveRetentionYears)}</dd>
                         <dt>결재양식</dt><dd>{selectedDoc.formName}</dd>
-                        <dt>보안등급</dt><dd>{selectedDoc.securityLevel}</dd>
-                        <dt>긴급</dt><dd>{selectedDoc.urgent ? "예" : "아니오"}</dd>
                         <dt>상태</dt><dd>{DOC_STATUS[selectedDoc.status]?.[0] ?? selectedDoc.status}</dd>
                         <dt>문서 종류</dt><dd>{selectedDoc.docKind === "OUTBOUND" ? "공문" : "일반"}</dd>
                         <dt>기안일</dt><dd>{formatUtcToLocal(selectedDoc.createdAtUtc)}</dd>
@@ -832,7 +874,7 @@ export const ApprovalPage: React.FC = () => {
                         </dd>
                         <dt>현 상태 경과</dt><dd>{selectedDoc.dwellHours != null ? `${selectedDoc.dwellHours}시간` : "-"}</dd>
                         {selectedDoc.originDocId != null && <><dt>원문서</dt><dd>재기안 (원문서 #{selectedDoc.originDocId})</dd></>}
-                      </dl>
+                      </DocInfoPanel>
                     )}
                   </aside>
                 </div>
@@ -841,83 +883,114 @@ export const ApprovalPage: React.FC = () => {
       ))}
 
       {subTab === "draft" && (
-        <form className="card" onSubmit={(e) => void handleDraftSubmit(e)} style={{ maxWidth: 760 }}>
-          <div className="card-header">
-            <span className="card-title">{editingDocId == null ? "새 결재 기안 작성" : "임시 저장 문서 이어서 작성"} ({activeCompany} 법인)</span>
-            {editingDocId != null && <button type="button" className="btn btn-sm" onClick={resetCompose}>새 문서로</button>}
+        <form className="card" onSubmit={(e) => void handleDraftSubmit(e)}>
+          {/* 양식 이름 + 양식 바로 위 도구 막대 (결재요청·임시저장·미리보기·취소·결재 정보) */}
+          <div className="appr-compose-head">
+            <h2 className="appr-compose-title">{selectedForm?.formName ?? "새 결재 기안 작성"}
+              <small className="appr-doc-form">{editingDocId != null ? " 임시 저장 문서" : ""} ({activeCompany} 법인)</small></h2>
+            <div className="appr-toolbar" role="toolbar" aria-label="기안 작업">
+              <button type="submit" className="appr-tool appr-tool-strong"><ToolIcon name="submit" />결재요청</button>
+              <button type="button" className="appr-tool" onClick={() => void saveDraftForm(true)}><ToolIcon name="save" />임시저장</button>
+              <button type="button" className="appr-tool" disabled={!selectedForm} onClick={() => setPreviewOpen(true)}><ToolIcon name="preview" />미리보기</button>
+              <button type="button" className="appr-tool" onClick={cancelCompose}><ToolIcon name="cancel" />취소</button>
+              <button type="button" className="appr-tool" disabled={selectedFormId == null} onClick={() => setLineDialogOpen(true)}
+                title="결재선·참조·열람·수신처 지정"><ToolIcon name="info" />결재 정보</button>
+            </div>
           </div>
-          <div className="form-grid">
-            <div className="field">
-              <label>결재 양식</label>
-              <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-                <strong>{selectedForm ? `[${selectedForm.category}] ${selectedForm.formName}` : "선택 안 함"}</strong>
-                <button type="button" className="btn btn-sm" onClick={() => setPickerOpen(true)}>{selectedForm ? "양식 변경" : "양식 선택"}</button>
+          {/* S03.1: 왼쪽 종이(양식 본문) / 오른쪽 사이드바(결재선·문서정보). 상세 화면과 같은 2단 배치 */}
+          <div className="appr-doc-body">
+            <div className="appr-paper">
+              <div className="field">
+                <label>결재 양식</label>
+                <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                  <strong>{selectedForm ? `[${selectedForm.category}] ${selectedForm.formName}` : "선택 안 함"}</strong>
+                  <button type="button" className="btn btn-sm" onClick={() => setPickerOpen(true)}>{selectedForm ? "양식 변경" : "양식 선택"}</button>
+                </div>
               </div>
-            </div>
-            <div className="field">
-              <label>보안 등급 (ABAC 통제 기준)</label>
-              <select value={draftSec} onChange={(e) => setDraftSec(e.target.value as SecurityLevel)}>
-                {([["PUBLIC", "PUBLIC (일반)"], ["INTERNAL", "INTERNAL (사내한)"], ["CONFIDENTIAL", "CONFIDENTIAL (대외비 — 사내망 전용)"]] as const).map(([v, l]) => (
-                  <option key={v} value={v} disabled={!!selectedForm && SEC_ORDER.indexOf(v) < SEC_ORDER.indexOf(selectedForm.minSecurityLevel)}>{l}</option>
-                ))}
-              </select>
-            </div>
-          </div>
-          <div className="field">
-            <label>기안 제목</label>
-            <input required value={draftTitle} onChange={(e) => setDraftTitle(e.target.value)} placeholder="결재 문서 제목을 입력하세요" />
-          </div>
-          {selectedForm && selectedForm.fields.length > 0 ? (
-            <div className="field">
-              <FormRenderer mode="edit" defs={selectedForm.fields} layout={selectedForm.layout} permissions={selectedForm.permissions}
-                values={fieldValues} onChange={setFieldValues} ctx={{ files: existingFiles }} />
-              {selectedForm.notes.length > 0 && (
-                <ul className="form-notes">{selectedForm.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+              <div className="field">
+                <label htmlFor="draft-title">제목</label>
+                <input id="draft-title" required value={draftTitle} onChange={(e) => setDraftTitle(e.target.value)} placeholder="결재 문서 제목을 입력하세요" />
+              </div>
+              {selectedForm && selectedForm.fields.length > 0 ? (
+                <div className="field">
+                  <FormRenderer mode="edit" defs={selectedForm.fields} layout={selectedForm.layout} permissions={selectedForm.permissions}
+                    values={fieldValues} onChange={setFieldValues} ctx={{ files: existingFiles }} />
+                  {selectedForm.notes.length > 0 && (
+                    <ul className="form-notes">{selectedForm.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+                  )}
+                </div>
+              ) : (
+                <div className="field">
+                  <label htmlFor="draft-content">기안 내용</label>
+                  <textarea id="draft-content" value={draftContent} onChange={(e) => setDraftContent(e.target.value)} placeholder="품의 상세 내용을 입력하세요" />
+                </div>
               )}
-            </div>
-          ) : (
-            <div className="field">
-              <label>기안 내용</label>
-              <textarea value={draftContent} onChange={(e) => setDraftContent(e.target.value)} placeholder="품의 상세 내용을 입력하세요" />
-            </div>
-          )}
 
-          <div className="field">
-            <label>첨부파일 (최대 10개, 파일당 20MB)</label>
-            <input
-              type="file"
-              multiple
-              onChange={(e) => { const picked = Array.from(e.target.files ?? []); setPendingFiles((fs) => [...fs, ...picked]); e.target.value = ""; }}
-            />
-            <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
-              {existingFiles.map((a) => (
-                <span key={a.fileId} className="badge badge-slate">
-                  📎 {a.originalName} ({formatSize(a.fileSizeBytes)}){" "}
-                  <button type="button" className="btn btn-sm btn-danger" onClick={() => void removeExistingFile(a.fileId)}>삭제</button>
-                </span>
-              ))}
-              {pendingFiles.map((f, i) => (
-                <span key={`${f.name}-${i}`} className="badge badge-amber">
-                  {f.name} ({formatSize(f.size)}){" "}
-                  <button type="button" className="btn btn-sm" onClick={() => setPendingFiles((fs) => fs.filter((_, j) => j !== i))}>제거</button>
-                </span>
-              ))}
-            </div>
-          </div>
-
-          <div className="field">
-            <label>결재 정보</label>
-            <div style={{ border: "1px solid #e2e8f0", borderRadius: 6, padding: 10, fontSize: 12.5 }}>
-              <div>
-                <b>결재선{lineValue.agreementMode === "PARALLEL" ? " (병렬 합의)" : ""}:</b>{" "}
-                {lineValue.line.length === 0 ? "없음" : lineValue.line.map((e, i) => `${i + 1}.${LINE_TYPE_LABEL[e.type]} ${memberLabel(org, e.userId)}`).join(" → ")}
+              <div className="field">
+                <label>첨부파일 (최대 10개, 파일당 20MB)</label>
+                <input
+                  type="file"
+                  multiple
+                  onChange={(e) => { const picked = Array.from(e.target.files ?? []); setPendingFiles((fs) => [...fs, ...picked]); e.target.value = ""; }}
+                />
+                <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginTop: 6 }}>
+                  {existingFiles.map((a) => (
+                    <span key={a.fileId} className="badge badge-slate">
+                      📎 {a.originalName} ({formatSize(a.fileSizeBytes)}){" "}
+                      <button type="button" className="btn btn-sm btn-danger" onClick={() => void removeExistingFile(a.fileId)}>삭제</button>
+                    </span>
+                  ))}
+                  {pendingFiles.map((f, i) => (
+                    <span key={`${f.name}-${i}`} className="badge badge-amber">
+                      {f.name} ({formatSize(f.size)}){" "}
+                      <button type="button" className="btn btn-sm" onClick={() => setPendingFiles((fs) => fs.filter((_, j) => j !== i))}>제거</button>
+                    </span>
+                  ))}
+                </div>
               </div>
-              <div><b>참조자:</b> {lineValue.referenceIds.map((id) => memberLabel(org, id)).join(", ") || "없음"}</div>
-              <div><b>열람자:</b> {lineValue.viewerIds.map((id) => memberLabel(org, id)).join(", ") || "없음"}</div>
-              <div><b>부서 참조:</b> {lineValue.deptReferenceIds.map((id) => deptName(org, id)).join(", ") || "없음"}</div>
-              <div><b>공문 수신처:</b> {lineValue.receiverDeptIds.map((id) => deptName(org, id)).join(", ") || "없음 (일반 문서)"}</div>
-              <button type="button" className="btn btn-sm" style={{ marginTop: 6 }} onClick={() => setLineDialogOpen(true)}>결재선·참조·열람·수신처 지정</button>
             </div>
+
+            <aside className="appr-side" aria-label="결재선과 문서 정보">
+              <div className="tabs">
+                <button type="button" className={`tab-btn ${composeTab === "line" ? "active" : ""}`} onClick={() => setComposeTab("line")}>결재선</button>
+                <button type="button" className={`tab-btn ${composeTab === "info" ? "active" : ""}`} onClick={() => setComposeTab("info")}>문서정보</button>
+              </div>
+              {composeTab === "line" ? (
+                <>
+                  {/* 결재선은 양식 기본값에서 시작한다. 순서·재직 여부 규칙은 상신 때 서버(ApprovalLineResolver)가 다시 확인한다 */}
+                  <ol className="appr-side-line">
+                    <li>
+                      <strong>{currentUser ? memberLabel(org, currentUser.userId) : userId}</strong>
+                      <small>{deptLabel}</small>
+                      <small>기안 작성 중</small>
+                    </li>
+                    {lineValue.line.map((e, i) => (
+                      <li key={`${e.type}-${e.userId}-${i}`}>
+                        <strong>{memberLabel(org, e.userId)}</strong>
+                        <small>{LINE_TYPE_LABEL[e.type]}{e.type === "AGREEMENT" && lineValue.agreementMode === "PARALLEL" ? " (병렬)" : ""} 예정</small>
+                      </li>
+                    ))}
+                  </ol>
+                  {lineValue.line.length === 0 && <p className="appr-side-empty">결재선이 없습니다. 「결재선 편집」으로 지정하세요.</p>}
+                  {(lineValue.deptReferenceIds.length > 0 || lineValue.receiverDeptIds.length > 0) && (
+                    <div className="appr-side-extra">
+                      {lineValue.deptReferenceIds.length > 0 && <div><b>부서 참조:</b> {lineValue.deptReferenceIds.map((id) => deptName(org, id)).join(", ")}</div>}
+                      {lineValue.receiverDeptIds.length > 0 && <div><b>공문 수신처:</b> {lineValue.receiverDeptIds.map((id) => deptName(org, id)).join(", ")}</div>}
+                    </div>
+                  )}
+                  <button type="button" className="btn btn-sm" style={{ marginTop: 8 }} disabled={selectedFormId == null}
+                    onClick={() => setLineDialogOpen(true)}>결재선 편집</button>
+                </>
+              ) : (
+                <DocInfoPanel readOnly={false} docNo={null} deptName={deptLabel}
+                  value={{ securityLevel: draftSec, isPublic: docMeta.isPublic, retentionYears: docMeta.retentionYears, urgent }}
+                  onChange={(v) => { setDraftSec(v.securityLevel); setUrgent(v.urgent); setDocMeta({ isPublic: v.isPublic, retentionYears: v.retentionYears }); }}
+                  formRetentionYears={selectedForm?.retentionYears ?? null} minSecurityLevel={selectedForm?.minSecurityLevel}
+                  references={[...lineValue.referenceIds.map((id) => memberLabel(org, id)), ...lineValue.deptReferenceIds.map((id) => `${deptName(org, id)} (부서)`)]}
+                  viewers={lineValue.viewerIds.map((id) => memberLabel(org, id))}
+                  onEditLine={selectedFormId == null ? undefined : () => setLineDialogOpen(true)} />
+              )}
+            </aside>
           </div>
           {lineDialogOpen && selectedFormId != null && (
             <ApprovalLineDialog
@@ -929,14 +1002,27 @@ export const ApprovalPage: React.FC = () => {
               onClose={() => setLineDialogOpen(false)}
             />
           )}
-          <p style={{ fontSize: 12, color: "#64748b" }}>
-            결재선은 양식 기본값에서 시작하며 자유롭게 바꿀 수 있습니다. 상신할 때 서버가 재직 여부와 순서 규칙(마지막은 결재, 후결은 맨 끝)을 다시 확인합니다.
-          </p>
-          <div style={{ display: "flex", gap: 8 }}>
-            <button type="button" className="btn" onClick={() => void saveDraftForm(true)}>임시 저장</button>
-            <button type="submit" className="btn btn-primary">결재요청</button>
-          </div>
         </form>
+      )}
+
+      {/* 미리보기: 결재자·인쇄 때 보일 모습 (입력값 그대로, 읽기 전용) */}
+      {previewOpen && selectedForm && (
+        <div className="modal-overlay" role="dialog" aria-modal="true" aria-label="미리보기"
+          onClick={(e) => { if (e.target === e.currentTarget) setPreviewOpen(false); }}
+          onKeyDown={(e) => { if (e.key === "Escape") setPreviewOpen(false); }}>
+          <div className="modal dz-preview">
+            <div className="card-header">
+              <span className="card-title">미리보기 — {selectedForm.formName}</span>
+              <button type="button" className="btn btn-sm" autoFocus onClick={() => setPreviewOpen(false)}>닫기</button>
+            </div>
+            <div className="appr-preview-body">
+              <h3 className="appr-preview-title">{draftTitle || "(제목 없음)"}</h3>
+              {selectedForm.fields.length > 0
+                ? <FormRenderer mode="print" defs={draftDefs(selectedForm.fields, selectedForm.permissions)} layout={selectedForm.layout} values={fieldValues} ctx={{ files: existingFiles }} />
+                : <div style={{ whiteSpace: "pre-wrap" }}>{draftContent || "(내용 없음)"}</div>}
+            </div>
+          </div>
+        </div>
       )}
 
       {pickerOpen && (
@@ -962,12 +1048,10 @@ export const ApprovalPage: React.FC = () => {
               <dd>
                 <textarea id="draft-opinion" value={opinion} maxLength={1000} onChange={(e) => setOpinion(e.target.value)} placeholder="의견을 작성해 주세요." />
               </dd>
-              <dt>긴급문서</dt>
-              <dd>
-                <label style={{ display: "flex", gap: 6, alignItems: "center" }}>
-                  <input type="checkbox" checked={urgent} onChange={(e) => setUrgent(e.target.checked)} /> 긴급
-                </label>
-                <div style={{ fontSize: 12, color: "#64748b" }}>결재자의 대기문서 가장 상단에 표시됩니다.</div>
+              <dt>문서정보</dt>
+              <dd style={{ fontSize: 12.5 }}>
+                긴급 {urgent ? "예" : "아니오"} · {docMeta.isPublic ? "공개" : "비공개"} · 보안등급 {draftSec} · 보존연한 {docMeta.retentionYears == null ? `양식 기본(${retentionLabel(selectedForm.retentionYears)})` : retentionLabel(docMeta.retentionYears)}
+                <div style={{ fontSize: 12, color: "#64748b" }}>바꾸려면 창을 닫고 오른쪽 「문서정보」 탭에서 고치세요.</div>
               </dd>
             </dl>
             <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, marginTop: 14 }}>

@@ -128,15 +128,18 @@ public class ApprovalController {
         // 기본 결재선: 역할 또는 특정인 (없으면 부서장 1단계)
         String stepsJson = objectMapper.writeValueAsString(approvalLineResolver.normalizeTemplateSteps(company, req.get("defaultSteps")));
 
+        // 결재 뒤 합의 허용: 디자이너 모달에서 새 양식을 한 번에 만들 때도 받는다 (없으면 기존처럼 FALSE)
+        boolean trailing = Boolean.TRUE.equals(req.get("allowTrailingAgreement"));
         Long formId = jdbc.queryForObject(
-            "INSERT INTO approval_form_templates (category_id, company_code, form_code, form_name, workflow_type, schema_json, default_steps_json, min_security_level, created_by) " +
-            "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?) RETURNING form_id",
-            Long.class, categoryId, company, formCode, formName, wfType, schemaJson, stepsJson, minSec, ctx.userId()
+            "INSERT INTO approval_form_templates (category_id, company_code, form_code, form_name, workflow_type, schema_json, default_steps_json, min_security_level, created_by, allow_trailing_agreement) " +
+            "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?) RETURNING form_id",
+            Long.class, categoryId, company, formCode, formName, wfType, schemaJson, stepsJson, minSec, ctx.userId(), trailing
         );
         // 정의는 버전으로도 남긴다 (version 1 게시, current 지정)
         ApprovalFormVersionController.publishSchema(jdbc, formId, schemaJson, ctx.userId());
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", String.valueOf(formId), "ADMIN_MANAGE", "ALLOW");
-        return Map.of("formId", formId, "companyCode", company, "formCode", formCode, "formName", formName, "workflowType", wfType, "minSecurityLevel", minSec);
+        return Map.of("formId", formId, "companyCode", company, "formCode", formCode, "formName", formName, "workflowType", wfType, "minSecurityLevel", minSec,
+            "allowTrailingAgreement", trailing);
     }
 
     /** 양식 수정: 이름·워크플로·최소 보안등급·기본 결재선·사용 여부. 양식의 법인 기준으로 관리 권한을 판정한다 */
@@ -252,7 +255,9 @@ public class ApprovalController {
         List<Map<String, Object>> docs = jdbc.queryForList(
             "SELECT d.doc_id, d.doc_no, d.company_code, d.dept_id, d.form_id, f.form_name, d.drafter_user_id, d.title, " +
             "d.payload_json::text AS payload_json, d.security_level, d.status, d.is_urgent, d.current_step_order, d.created_at_utc, d.completed_at_utc, " +
-            "d.status_changed_at, d.due_at, d.origin_doc_id, d.doc_kind, " +
+            "d.status_changed_at, d.due_at, d.origin_doc_id, d.doc_kind, d.is_public, d.retention_years, " +
+            // 실제 적용 보존연한: 문서 값이 없으면 양식 기본값 (양식 정의 검증에서 정수만 받는다)
+            "COALESCE(d.retention_years, (f.schema_json->>'retentionYears')::int) AS effective_retention_years, " +
             "u.full_name AS drafter_name, u.position_title AS drafter_title, dd.dept_name " +
             "FROM approval_documents d JOIN approval_form_templates f ON d.form_id = f.form_id " +
             "LEFT JOIN erp_users u ON u.user_id = d.drafter_user_id LEFT JOIN erp_departments dd ON dd.dept_id = d.dept_id " +
@@ -491,6 +496,9 @@ public class ApprovalController {
         String title = String.valueOf(req.get("title"));
         String content = String.valueOf(req.getOrDefault("content", ""));
         boolean urgent = Boolean.TRUE.equals(req.get("urgent"));
+        // 문서정보: 공개여부(저장·표시만, 열람 권한엔 아직 반영 안 함)·보존연한(NULL = 양식 기본값). 허용값은 DB CHECK 와 같다
+        boolean isPublic = Boolean.TRUE.equals(req.get("isPublic"));
+        Integer retentionYears = retentionYears(req.get("retentionYears"));
         boolean saveAsDraft = Boolean.TRUE.equals(req.get("saveAsDraft"));
         // 구조화 양식이면 항목 값을 양식 정의대로 검증·정규화한다 (필수 항목은 상신 때만, 사용일수는 서버 계산)
         String schemaJson = (String) form.get("schema_json");
@@ -570,15 +578,15 @@ public class ApprovalController {
             String draftPayload = objectMapper.writeValueAsString(draftMap);
             if (draftId == null) {
                 draftId = jdbc.queryForObject(
-                    "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, is_urgent, doc_kind, form_version_id) " +
-                    "VALUES (NULL, ?, ?, ?, ?, ?, ?::jsonb, ?, 'DRAFT', ?, ?, ?) RETURNING doc_id",
-                    Long.class, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, draftPayload, secLevel, urgent, docKind, formVersionId
+                    "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, is_urgent, doc_kind, form_version_id, is_public, retention_years) " +
+                    "VALUES (NULL, ?, ?, ?, ?, ?, ?::jsonb, ?, 'DRAFT', ?, ?, ?, ?, ?) RETURNING doc_id",
+                    Long.class, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, draftPayload, secLevel, urgent, docKind, formVersionId, isPublic, retentionYears
                 );
             } else {
                 jdbc.update(
-                    "UPDATE approval_documents SET dept_id = ?, form_id = ?, title = ?, payload_json = ?::jsonb, security_level = ?, is_urgent = ?, doc_kind = ?, form_version_id = ? " +
-                    "WHERE doc_id = ? AND status = 'DRAFT'",
-                    ctx.activeDeptId(), formId, title, draftPayload, secLevel, urgent, docKind, formVersionId, draftId
+                    "UPDATE approval_documents SET dept_id = ?, form_id = ?, title = ?, payload_json = ?::jsonb, security_level = ?, is_urgent = ?, doc_kind = ?, form_version_id = ?, " +
+                    "is_public = ?, retention_years = ? WHERE doc_id = ? AND status = 'DRAFT'",
+                    ctx.activeDeptId(), formId, title, draftPayload, secLevel, urgent, docKind, formVersionId, isPublic, retentionYears, draftId
                 );
             }
             rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_DOC", String.valueOf(draftId), "SAVE_DRAFT", "ALLOW");
@@ -599,17 +607,17 @@ public class ApprovalController {
         Long docId;
         if (draftId == null) {
             docId = jdbc.queryForObject(
-                "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, current_step_order, is_urgent, doc_kind, form_version_id) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, ?, 'IN_PROGRESS', 1, ?, ?, ?) RETURNING doc_id",
-                Long.class, docNo, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, payloadJson, secLevel, urgent, docKind, formVersionId
+                "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, status, current_step_order, is_urgent, doc_kind, form_version_id, is_public, retention_years) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?::jsonb, ?, 'IN_PROGRESS', 1, ?, ?, ?, ?, ?) RETURNING doc_id",
+                Long.class, docNo, ctx.activeCompanyCode(), ctx.activeDeptId(), formId, ctx.userId(), title, payloadJson, secLevel, urgent, docKind, formVersionId, isPublic, retentionYears
             );
         } else {
             // 기안일은 상신 시점으로 맞춘다
             jdbc.update(
                 "UPDATE approval_documents SET doc_no = ?, dept_id = ?, form_id = ?, title = ?, payload_json = ?::jsonb, security_level = ?, " +
-                "is_urgent = ?, doc_kind = ?, form_version_id = ?, status = 'IN_PROGRESS', current_step_order = 1, created_at_utc = (NOW() AT TIME ZONE 'UTC') " +
+                "is_urgent = ?, doc_kind = ?, form_version_id = ?, is_public = ?, retention_years = ?, status = 'IN_PROGRESS', current_step_order = 1, created_at_utc = (NOW() AT TIME ZONE 'UTC') " +
                 "WHERE doc_id = ? AND status = 'DRAFT'",
-                docNo, ctx.activeDeptId(), formId, title, payloadJson, secLevel, urgent, docKind, formVersionId, draftId
+                docNo, ctx.activeDeptId(), formId, title, payloadJson, secLevel, urgent, docKind, formVersionId, isPublic, retentionYears, draftId
             );
             docId = draftId;
         }
@@ -702,6 +710,16 @@ public class ApprovalController {
             "VALUES (?, ?, 0, ?, ?, 0, 'UNREAD')",
             docId, company, userId, stepType
         );
+    }
+
+    /** 문서별 보존연한 허용값 (년, 0 = 영구). DB CHECK chk_approval_doc_retention 과 같다 */
+    static final Set<Integer> RETENTION_YEARS = Set.of(0, 1, 3, 5, 10, 30);
+
+    /** 보존연한 입력: 없거나 null 이면 양식 기본값(NULL), 허용 목록 밖이면 400 */
+    static Integer retentionYears(Object raw) {
+        if (raw == null) return null;
+        if (raw instanceof Integer n && RETENTION_YEARS.contains(n)) return n;
+        throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "보존연한은 1·3·5·10·30년 또는 영구(0)만 고를 수 있습니다.");
     }
 
     private static String urgentPrefix(boolean urgent) {

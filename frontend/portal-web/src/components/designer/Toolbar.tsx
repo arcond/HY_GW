@@ -18,11 +18,14 @@ export const Toolbar: React.FC<{
   const isDraft = v?.status === "DRAFT";
   return (
     <div className="dz-toolbar" role="toolbar" aria-label="양식 디자이너 도구">
-      <select aria-label="양식 버전" value={p.versionId ?? ""} disabled={p.busy} onChange={(e) => p.onVersion(Number(e.target.value))}>
-        {p.versions.map((x) => (
-          <option key={x.versionId} value={x.versionId}>v{x.versionNo} {STATUS_LABEL[x.status]}{x.isCurrent ? " · 사용 중" : ""}</option>
-        ))}
-      </select>
+      {/* 새 양식(S03.1)은 아직 버전이 없다: 버전 고르기를 숨긴다 */}
+      {p.versions.length > 0 && (
+        <select aria-label="양식 버전" value={p.versionId ?? ""} disabled={p.busy} onChange={(e) => p.onVersion(Number(e.target.value))}>
+          {p.versions.map((x) => (
+            <option key={x.versionId} value={x.versionId}>v{x.versionNo} {STATUS_LABEL[x.status]}{x.isCurrent ? " · 사용 중" : ""}</option>
+          ))}
+        </select>
+      )}
       {v && !isDraft && <span className="badge badge-slate">읽기 전용</span>}
       {p.dirty && <span className="badge badge-amber">저장 안 됨</span>}
       <span className="dz-toolbar-gap" />

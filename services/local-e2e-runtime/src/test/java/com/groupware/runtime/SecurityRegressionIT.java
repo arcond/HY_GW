@@ -1366,6 +1366,33 @@ class SecurityRegressionIT {
         assertThat(saveRefs(draftA, Map.of("evidence", List.of(fileA)))).isEqualTo(200);
     }
 
+    @Test @Order(65)
+    void 상신한_문서의_문서정보는_누구도_바꿀_수_없고_다른_사용자는_임시저장도_못_고친다() throws Exception {
+        long docId = leaveDraft("s031-lock", "INTERNAL");
+        long leaveId = formId(json(get("/bff/v1/approvals/forms").with(staffKr()), 200), "LEAVE_REQ");
+        Map<String, Object> change = new java.util.HashMap<>(Map.of("formId", leaveId, "title", "s031-lock", "content", "x",
+            "saveAsDraft", true, "isPublic", false, "retentionYears", 1));
+
+        // 남의 임시 저장(같은 법인 다른 사용자·다른 법인 사용자)은 404 — 존재도 드러내지 않는다
+        json(putJson("/approvals/documents/" + docId, change).with(ceoKr()), 404);
+        json(putJson("/approvals/documents/" + docId, change).with(staffVn()), 404);
+
+        // 상신한 뒤에는 기안자도 공개여부·보존연한·결재선을 바꿀 수 없다 (409, DB 값 그대로)
+        submitDraft(docId, "s031-lock", "INTERNAL", "isPublic", true, "retentionYears", 5);
+        json(putJson("/approvals/documents/" + docId, change).with(staffKr()), 409);
+        change.put("saveAsDraft", false);
+        change.put("line", List.of(Map.of("type", "APPROVAL", "userId", "ceo.kr")));
+        json(putJson("/approvals/documents/" + docId, change).with(staffKr()), 409);
+        assertThat(dbString("SELECT is_public::text || '/' || retention_years FROM approval_documents WHERE doc_id = " + docId))
+            .isEqualTo("true/5");
+
+        // 결재 처리 요청에 문서정보를 끼워 보내도 무시된다 (처리 API 는 문서정보를 읽지 않는다)
+        json(postJson("/approvals/documents/" + docId + "/decision",
+            Map.of("decisionType", "APPROVE", "isPublic", false, "retentionYears", 1)).with(internal(adminKr())), 200);
+        assertThat(dbString("SELECT is_public::text || '/' || retention_years FROM approval_documents WHERE doc_id = " + docId))
+            .isEqualTo("true/5");
+    }
+
     // ---------------------------------------------------------------- 헬퍼
 
     private static Connection appConnection() throws SQLException {
