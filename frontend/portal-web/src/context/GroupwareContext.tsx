@@ -185,6 +185,12 @@ export interface ApprovalDocument {
   /** INTERNAL = 일반, OUTBOUND = 공문(수신 부서 지정) */
   docKind: "INTERNAL" | "OUTBOUND";
   receipts: ApprovalReceipt[];
+  /** S03.1 문서정보: 공개여부 (저장·표시만, 열람 권한엔 아직 반영 안 함) */
+  isPublic: boolean;
+  /** 문서에 고른 보존연한(년, 0 = 영구). null 이면 양식 기본값 */
+  retentionYears: number | null;
+  /** 실제 적용 보존연한 (문서 값 → 양식 기본값, 서버 계산). 둘 다 없으면 null */
+  effectiveRetentionYears: number | null;
 }
 
 export type ApprovalDelay = "NONE" | "ON_TRACK" | "AT_RISK" | "OVERDUE";
@@ -466,6 +472,9 @@ export interface DraftRequest {
   docKind: "INTERNAL" | "OUTBOUND";
   receiverDeptIds: string[];
   urgent: boolean;
+  /** 문서정보: 공개여부·보존연한(null = 양식 기본값). 서버가 허용값을 다시 검증한다 */
+  isPublic: boolean;
+  retentionYears: number | null;
   /** 구조화 양식 항목 값 */
   fields: FormFieldValues;
   /** 상신 때 기안의견 (임시 저장에는 쓰지 않는다) */
@@ -598,6 +607,9 @@ const mapDocument = (d: Record<string, unknown>): ApprovalDocument => {
     dwellHours: d.dwell_hours == null ? null : Number(d.dwell_hours),
     originDocId: d.origin_doc_id == null ? null : Number(d.origin_doc_id),
     docKind: d.doc_kind === "OUTBOUND" ? "OUTBOUND" : "INTERNAL",
+    isPublic: Boolean(d.is_public),
+    retentionYears: d.retention_years == null ? null : Number(d.retention_years),
+    effectiveRetentionYears: d.effective_retention_years == null ? null : Number(d.effective_retention_years),
     receipts: ((Array.isArray(d.receipts) ? d.receipts : []) as Record<string, unknown>[]).map((r) => ({
       receiptId: Number(r.receipt_id),
       receiverDeptId: String(r.receiver_dept_id),
@@ -897,6 +909,8 @@ export const GroupwareProvider: React.FC<{ children: React.ReactNode }> = ({ chi
     content: d.content,
     securityLevel: d.securityLevel,
     urgent: d.urgent,
+    isPublic: d.isPublic,
+    retentionYears: d.retentionYears,
     line: d.line,
     agreementMode: d.agreementMode,
     referenceUserIds: d.referenceUserIds,

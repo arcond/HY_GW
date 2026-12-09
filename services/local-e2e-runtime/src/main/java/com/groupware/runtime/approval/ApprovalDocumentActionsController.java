@@ -81,9 +81,11 @@ public class ApprovalDocumentActionsController {
         Map<String, Object> payload = draftPayload(docId, String.valueOf(doc.get("payload_json")));
         Long newId = jdbc.queryForObject(
             "INSERT INTO approval_documents (doc_no, company_code, dept_id, form_id, drafter_user_id, title, payload_json, security_level, " +
-            "status, is_urgent, doc_kind, origin_doc_id) VALUES (NULL, ?, ?, ?, ?, ?, ?::jsonb, ?, 'DRAFT', ?, ?, ?) RETURNING doc_id",
+            "status, is_urgent, doc_kind, origin_doc_id, is_public, retention_years) VALUES (NULL, ?, ?, ?, ?, ?, ?::jsonb, ?, 'DRAFT', ?, ?, ?, ?, ?) RETURNING doc_id",
             Long.class, ctx.activeCompanyCode(), ctx.activeDeptId(), doc.get("form_id"), ctx.userId(), doc.get("title"),
-            objectMapper.writeValueAsString(payload), doc.get("security_level"), doc.get("is_urgent"), doc.get("doc_kind"), docId);
+            // 문서정보(공개여부·보존연한)도 원문서 값을 그대로 이어받는다
+            objectMapper.writeValueAsString(payload), doc.get("security_level"), doc.get("is_urgent"), doc.get("doc_kind"), docId,
+            doc.get("is_public"), doc.get("retention_years"));
         copyAttachments(ctx, docId, newId);
         jdbc.update(
             "INSERT INTO approval_histories (doc_id, company_code, actor_user_id, action_type, step_order, from_status, to_status, comments) " +
@@ -134,7 +136,7 @@ public class ApprovalDocumentActionsController {
     private Map<String, Object> loadDoc(AuthContext ctx, Long docId, boolean ownOnly) {
         List<Map<String, Object>> docs = jdbc.queryForList(
             "SELECT doc_id, company_code, dept_id, form_id, drafter_user_id, title, payload_json::text AS payload_json, security_level, " +
-            "status, is_urgent, doc_kind, current_step_order FROM approval_documents WHERE doc_id = ? AND company_code = ?" +
+            "status, is_urgent, doc_kind, is_public, retention_years, current_step_order FROM approval_documents WHERE doc_id = ? AND company_code = ?" +
             (ownOnly ? " AND drafter_user_id = ? FOR UPDATE" : ""),
             ownOnly ? new Object[]{docId, ctx.activeCompanyCode(), ctx.userId()} : new Object[]{docId, ctx.activeCompanyCode()});
         if (docs.isEmpty()) {

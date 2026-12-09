@@ -68,7 +68,8 @@
 | 17 | `17_approval_comments.sql` | (기존) | #50 |
 | 18 | `18_approval_core.sql` | 결재 (S01) | (예정) |
 | 19 | `19_approval_form_versions.sql` | 결재 (S02) | (예정) |
-| 20 | | | |
+| 20 | `20_approval_doc_meta.sql` | 결재 (S03.1) | (예정) |
+| 21 | | | |
 
 ## 4. 브랜치·PR·CI
 

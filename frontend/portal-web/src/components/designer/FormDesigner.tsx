@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
-import { ApprovalFormTemplate, FormFieldDef, FormFieldValues, FormVersion, useGroupware } from "../../context/GroupwareContext";
+import React, { useCallback, useEffect, useImperativeHandle, useMemo, useState } from "react";
+import { ApprovalFormTemplate, FormFieldDef, FormFieldValues, FormVersion, TemplateStep, useGroupware } from "../../context/GroupwareContext";
 import { FormRenderer } from "../FormRenderer";
 import { Canvas } from "./Canvas";
 import { Palette } from "./Palette";
@@ -19,12 +19,31 @@ const parse = (json: string): Schema => {
 };
 const message = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
+/** 모달이 디자이너에 요청하는 저장 동작 (S03.1: 양식 정보와 설계를 모달의 「저장」 하나로 저장) */
+export interface DesignerHandle {
+  /** 새 양식: 검증해 서버로 보낼 정의. 문제가 있으면 캔버스에 표시하고 null */
+  check: () => Schema | null;
+  /** 기존 양식: 바뀐 초안 버전을 저장. 실패 문구는 디자이너가 보인다 */
+  saveIfDirty: () => Promise<boolean>;
+  /** 서버 거부 문구를 보이고, 찾은 항목을 캔버스에 표시한다 */
+  fail: (e: unknown) => void;
+}
+
+/** 디자이너가 쓰는 양식 정보: 모달에서 편집 중인 값 (새 양식은 아직 서버에 없다) */
+export interface DesignerMeta {
+  formName: string; defaultSteps: TemplateStep[];
+  companyCode: ApprovalFormTemplate["companyCode"]; minSecurityLevel: ApprovalFormTemplate["minSecurityLevel"];
+}
+
 /**
  * S03 3단 노코드 양식 디자이너 (관리자 > 결재양식 관리).
  * 상태는 양식 정의 JSON 하나(되돌리기 50단계)이고, 저장은 S02 버전 API 로만 한다: 초안(DRAFT) 고치기·게시·새 버전 복사·폐기.
  * 게시된 버전은 읽기 전용. 대외비·전사 공통(ALL) 양식은 SYSTEM_ADMIN 역할만 편집 버튼이 보인다 (서버가 다시 막는다).
+ * S03.1: formId 가 null 이면 새 양식 모드 — 버전 API 를 부르지 않고 정의를 화면에만 두며, 모달이 handleRef.check() 로 받아 양식과 함께 만든다.
  */
-export const FormDesigner: React.FC<{ form: ApprovalFormTemplate; onDirtyChange?: (dirty: boolean) => void }> = ({ form, onDirtyChange }) => {
+export const FormDesigner: React.FC<{
+  formId: number | null; meta: DesignerMeta; handleRef?: React.Ref<DesignerHandle>; onDirtyChange?: (dirty: boolean) => void;
+}> = ({ formId, meta, handleRef, onDirtyChange }) => {
   const { loadFormVersions, createFormVersion, updateFormVersion, publishFormVersion, retireFormVersion, currentUser } = useGroupware();
   const [versions, setVersions] = useState<FormVersion[]>([]);
   const [versionId, setVersionId] = useState<number | null>(null);
@@ -42,9 +61,11 @@ export const FormDesigner: React.FC<{ form: ApprovalFormTemplate; onDirtyChange?
 
   const schema = hist.present;
   const version = versions.find((v) => v.versionId === versionId);
-  const restricted = form.companyCode === "ALL" || form.minSecurityLevel === "CONFIDENTIAL";
+  const isNew = formId == null;
+  const restricted = meta.companyCode === "ALL" || meta.minSecurityLevel === "CONFIDENTIAL";
   const canEdit = !restricted || (currentUser?.roles ?? []).includes("SYSTEM_ADMIN");
-  const readOnly = !canEdit || version?.status !== "DRAFT";
+  // 새 양식은 버전이 없으므로 처음부터 편집 가능 (만들 때 서버가 v1 게시)
+  const readOnly = !canEdit || (!isNew && version?.status !== "DRAFT");
   const dirty = !readOnly && JSON.stringify(schema) !== base;
   useEffect(() => { onDirtyChange?.(dirty); }, [dirty, onDirtyChange]);
 
@@ -57,10 +78,11 @@ export const FormDesigner: React.FC<{ form: ApprovalFormTemplate; onDirtyChange?
   };
   /** 버전 목록을 다시 읽고 고른다: 지정 id → 가장 최근 초안 → 사용 중 버전 */
   const reload = useCallback(async (pick?: number) => {
-    const vs = await loadFormVersions(form.formId);
+    if (formId == null) { setVersions([]); open(undefined); return; }
+    const vs = await loadFormVersions(formId);
     setVersions(vs);
     open(vs.find((v) => v.versionId === pick) ?? vs.find((v) => v.status === "DRAFT") ?? vs.find((v) => v.isCurrent) ?? vs[0]);
-  }, [form.formId, loadFormVersions]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [formId, loadFormVersions]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => { setError(""); setNotice(""); reload().catch((e) => setError(message(e))); }, [reload]);
 
   const change = (next: Schema, tag?: string) => { setHist((h) => commit(h, next, tag)); setProblems([]); setNotice(""); };
@@ -82,10 +104,22 @@ export const FormDesigner: React.FC<{ form: ApprovalFormTemplate; onDirtyChange?
   const saveDraft = async (): Promise<boolean> => {
     const found = validate(schema);
     if (found.length) { setProblems(found); setError(found[0].message); if (found[0].key) setSelected(found[0].key); return false; }
-    await updateFormVersion(form.formId, versionId!, normalize(schema));
+    await updateFormVersion(formId!, versionId!, normalize(schema));
     setBase(JSON.stringify(schema));
     return true;
   };
+  useImperativeHandle(handleRef, () => ({
+    check: () => {
+      const found = validate(schema);
+      if (found.length) { setProblems(found); setError(found[0].message); if (found[0].key) setSelected(found[0].key); return null; }
+      return normalize(schema);
+    },
+    saveIfDirty: async () => {
+      if (!dirty) return true;
+      try { return await saveDraft(); } catch (e) { fail(e); return false; }
+    },
+    fail,
+  }));
   const published = useMemo(() => { const cur = versions.find((v) => v.isCurrent); return cur ? parse(cur.schemaJson) : null; }, [versions]);
   const changedTypes = readOnly ? [] : typeChanges(schema, published);
 
@@ -95,18 +129,18 @@ export const FormDesigner: React.FC<{ form: ApprovalFormTemplate; onDirtyChange?
     const warn = changedTypes.length ? `\n\n사용 중인 버전과 형식이 달라진 항목: ${changedTypes.join(", ")} (기존 문서는 저장된 정의를 그대로 씁니다)` : "";
     if (!confirm(`게시하면 새 문서부터 이 버전을 씁니다. 기존 문서는 저장된 정의를 그대로 씁니다.${warn}`)) return;
     const id = versionId!;
-    await publishFormVersion(form.formId, id);
+    await publishFormVersion(formId!, id);
     await reload(id);
     setNotice("게시했습니다. 새 결재부터 이 버전을 씁니다.");
   });
   const onCopy = () => run(async () => {
-    await createFormVersion(form.formId, normalize(schema));
+    await createFormVersion(formId!, normalize(schema));
     await reload();
     setNotice("새 초안을 만들었습니다. 고친 뒤 임시 저장·게시하세요.");
   });
   const onRetire = () => run(async () => {
     if (!version || !confirm(`v${version.versionNo} 버전을 폐기하시겠습니까?`)) return;
-    await retireFormVersion(form.formId, version.versionId);
+    await retireFormVersion(formId!, version.versionId);
     await reload(version.versionId);
   });
   const onVersion = (id: number) => {
@@ -147,6 +181,7 @@ export const FormDesigner: React.FC<{ form: ApprovalFormTemplate; onDirtyChange?
         canUndo={!readOnly && hist.past.length > 0} canRedo={!readOnly && hist.future.length > 0}
         onUndo={() => setHist(undo)} onRedo={() => setHist(redo)} onSave={() => void onSave()} onPublish={() => void onPublish()}
         onCopy={() => void onCopy()} onRetire={() => void onRetire()} onPreview={setPreview} />
+      {isNew && canEdit && <div className="dz-hint">새 양식: 위 「저장」을 누르면 양식 정보와 이 설계가 함께 저장되고 v1로 게시됩니다.</div>}
       {!canEdit && <div className="admin-notice-ok" role="status">대외비·전사 공통 양식은 SYSTEM_ADMIN 역할만 고칠 수 있습니다. 보기만 가능합니다.</div>}
       {canEdit && version && version.status !== "DRAFT" && <div className="dz-hint">게시·폐기된 버전은 고칠 수 없습니다. "새 버전으로 복사"로 초안을 만들어 고치세요.</div>}
       {changedTypes.length > 0 && <div className="dz-warn" role="status">사용 중인 버전과 형식이 달라진 항목: {changedTypes.join(", ")}. 기존 문서는 저장된 정의로 그대로 보입니다.</div>}
@@ -155,13 +190,14 @@ export const FormDesigner: React.FC<{ form: ApprovalFormTemplate; onDirtyChange?
 
       <div className="dz-body">
         <Palette disabled={readOnly} onAdd={onAdd} onAddSection={() => change(addSection(schema))} />
-        <Canvas schema={schema} formName={form.formName} steps={form.defaultSteps} selected={selected} errorKeys={errorKeys} disabled={readOnly}
+        <Canvas schema={schema} formName={meta.formName} steps={meta.defaultSteps} selected={selected} errorKeys={errorKeys} disabled={readOnly}
           values={values} onValues={setValues} onSelect={setSelected} onChange={change} />
         <PropertyPanel schema={schema} selected={selected} disabled={readOnly} onChange={change} onRename={onRename} />
       </div>
 
       {preview && (
-        <div className="modal-overlay" onClick={() => setPreview(null)} onKeyDown={(e) => { if (e.key === "Escape") setPreview(null); }}>
+        <div className="modal-overlay" onClick={(e) => { e.stopPropagation(); setPreview(null); }}
+          onKeyDown={(e) => { if (e.key === "Escape") { e.stopPropagation(); setPreview(null); } }}>
           <div className="modal dz-preview" role="dialog" aria-modal="true" aria-label="양식 미리보기" onClick={(e) => e.stopPropagation()}>
             <div className="dz-tabs" role="tablist">
               {([["drafter", "기안자 보기"], ["approver", "결재자 보기"], ["print", "인쇄 보기"]] as [PreviewMode, string][]).map(([m, l]) => (
@@ -183,7 +219,7 @@ export const FormDesigner: React.FC<{ form: ApprovalFormTemplate; onDirtyChange?
               </div>
             )}
             <div className={`dz-paper${schema.layout?.paper === "A4_LANDSCAPE" ? " dz-landscape" : ""}`}>
-              <h3 className="dz-paper-title">{schema.layout?.header?.title || form.formName}</h3>
+              <h3 className="dz-paper-title">{schema.layout?.header?.title || meta.formName}</h3>
               {preview === "drafter" && <FormRenderer mode="edit" defs={schema.fields} layout={schema.layout} permissions={schema.permissions} values={values} onChange={setValues} />}
               {preview === "approver" && <FormRenderer mode="view" defs={approverDefs} layout={schema.layout} values={values} onChange={setValues} editable={approverEditable} />}
               {preview === "print" && <FormRenderer mode="print" defs={drafterDefs} layout={schema.layout} values={values} />}
