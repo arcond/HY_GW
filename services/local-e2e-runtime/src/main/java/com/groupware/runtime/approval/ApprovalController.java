@@ -131,9 +131,9 @@ public class ApprovalController {
         // 결재 뒤 합의 허용: 디자이너 모달에서 새 양식을 한 번에 만들 때도 받는다 (없으면 기존처럼 FALSE)
         boolean trailing = Boolean.TRUE.equals(req.get("allowTrailingAgreement"));
         Long formId = jdbc.queryForObject(
-            "INSERT INTO approval_form_templates (category_id, company_code, form_code, form_name, workflow_type, schema_json, default_steps_json, min_security_level, created_by, allow_trailing_agreement) " +
-            "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?) RETURNING form_id",
-            Long.class, categoryId, company, formCode, formName, wfType, schemaJson, stepsJson, minSec, ctx.userId(), trailing
+            "INSERT INTO approval_form_templates (category_id, company_code, form_code, form_name, workflow_type, schema_json, default_steps_json, min_security_level, created_by, allow_trailing_agreement, updated_by, updated_at_utc) " +
+            "VALUES (?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?, now()) RETURNING form_id",
+            Long.class, categoryId, company, formCode, formName, wfType, schemaJson, stepsJson, minSec, ctx.userId(), trailing, ctx.userId()
         );
         // 정의는 버전으로도 남긴다 (version 1 게시, current 지정)
         ApprovalFormVersionController.publishSchema(jdbc, formId, schemaJson, ctx.userId());
@@ -149,7 +149,7 @@ public class ApprovalController {
     public Map<String, Object> updateApprovalForm(AuthContext ctx, @PathVariable Long formId, @RequestBody Map<String, Object> req) throws Exception {
         rlsAudit.applyRls(ctx);
         List<Map<String, Object>> forms = jdbc.queryForList(
-            "SELECT company_code, form_name, workflow_type, min_security_level, active_yn, category_id, schema_json::text AS schema_json, default_steps_json::text AS default_steps_json, allow_trailing_agreement " +
+            "SELECT company_code, form_name, workflow_type, min_security_level, active_yn, category_id, schema_json::text AS schema_json, default_steps_json::text AS default_steps_json, allow_trailing_agreement, current_version_id " +
             "FROM approval_form_templates WHERE form_id = ? AND company_code IN ('ALL', ?) FOR UPDATE",
             formId, ctx.activeCompanyCode()
         );
@@ -163,6 +163,12 @@ public class ApprovalController {
         String wfType = req.get("workflowType") instanceof String s && !s.isBlank() ? s.trim() : String.valueOf(form.get("workflow_type"));
         String minSec = req.get("minSecurityLevel") != null ? SecurityLevels.requireValid(req.get("minSecurityLevel")) : String.valueOf(form.get("min_security_level"));
         boolean active = req.get("active") instanceof Boolean b ? b : Boolean.TRUE.equals(form.get("active_yn"));
+        // 가져온 양식(게시 버전 없음)은 초안을 게시하기 전에는 사용으로 바꿀 수 없다 (빈 정의로 기안되는 것 방지).
+        // 이미 사용 중인 옛 양식(버전 없이 시드된 양식)의 다른 항목 저장은 막지 않는다
+        if (Boolean.TRUE.equals(req.get("active")) && !Boolean.TRUE.equals(form.get("active_yn"))
+            && form.get("current_version_id") == null && req.get("schema") == null) {
+            throw new ResponseStatusException(HttpStatus.CONFLICT, "게시된 버전이 없는 양식은 사용할 수 없습니다. 디자이너에서 초안을 먼저 게시하세요.");
+        }
         String stepsJson = req.containsKey("defaultSteps")
             ? objectMapper.writeValueAsString(approvalLineResolver.normalizeTemplateSteps(company, req.get("defaultSteps")))
             : String.valueOf(form.get("default_steps_json"));
@@ -174,8 +180,8 @@ public class ApprovalController {
         boolean trailing = req.get("allowTrailingAgreement") instanceof Boolean b ? b : Boolean.TRUE.equals(form.get("allow_trailing_agreement"));
         jdbc.update(
             "UPDATE approval_form_templates SET form_name = ?, workflow_type = ?, min_security_level = ?, active_yn = ?, default_steps_json = ?::jsonb, " +
-            "schema_json = ?::jsonb, category_id = ?, allow_trailing_agreement = ? WHERE form_id = ?",
-            formName, wfType, minSec, active, stepsJson, schemaJson, categoryId, trailing, formId
+            "schema_json = ?::jsonb, category_id = ?, allow_trailing_agreement = ?, updated_by = ?, updated_at_utc = now() WHERE form_id = ?",
+            formName, wfType, minSec, active, stepsJson, schemaJson, categoryId, trailing, ctx.userId(), formId
         );
         // 기존 양식 화면에서 정의를 바꾸면 새 게시 버전으로 남긴다 (진행 중 문서는 저장 시점 스냅샷을 계속 쓴다)
         if (req.get("schema") != null) ApprovalFormVersionController.publishSchema(jdbc, formId, schemaJson, ctx.userId());

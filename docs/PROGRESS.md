@@ -11,7 +11,7 @@
 | S02 | 양식 엔진: 버전 관리·종이양식 JSON 렌더러 (`specs/S02_form_engine.md`) | 완료 | 브랜치 `feat/form-s02-engine` | 48 / 17 | 9443 배포·`/gw/` 확인 2026-12-08. v2 양식 실사용 확인은 S03에서 |
 | S03 | 3단 Drag & Drop 노코드 디자이너 UI (`specs/S03_form_designer_ui.md`) | 완료 | PR #60 main 병합 (`d3a3516`) | 48 / 17 | 서버 변경 없음. 9443 배포·`/gw/` 확인 2026-12-08~09, 휴가신청서 v2 게시 |
 | S03.1 | 결재 화면 우측 사이드바(결재선·문서정보)·양식 디자이너 모달 | 완료 | PR #62 main 병합 (`dcb2ace`) | 49 / 18 | SQL 20. 9443 배포·`/gw/` 확인 2026-12-09, Step 1 "권장안으로 승인" |
-| S04 | 양식 관리 리뉴얼·구 양식 HTML→JSON 변환 | 대기 | | | |
+| S04 | 양식 관리 리뉴얼·구 양식 HTML→JSON 변환 (`specs/S04_form_migration.md`) | 완료 (커밋 전) | 브랜치 `feat/form-s04-migration` | 51 / 19 | SQL 21. 9443 배포·`/gw/` 확인 2026-12-09, 양식 표 줄바꿈 보완 적용(화면 재확인 전) |
 | S05–S24 | (정해지면 추가) | | | | |
 | S25 | 전 직원 전환 (`/gw/` 관리자 게이트 해제, Mailpit → 실메일) | 대기 | | | |
 
@@ -272,3 +272,52 @@
   - 기안 화면 위쪽: 양식 이름 제목 + 양식 바로 위 도구 막대(결재요청·임시저장·미리보기·취소·결재 정보). 미리보기 = 입력값 인쇄 모양 읽기 전용 창, 취소 = 확인 뒤 문서함으로(임시 저장본은 남음), 결재 정보 = 결재선 편집 창. 「새 문서로」 버튼은 없앰.
   - `/gw/` 확인: 휴가신청서 고른 뒤 다시 「새 결재 진행」 → 선택 창 열림. 명함신청서 + 제목 입력 뒤 「새 결재 진행」 → 확인 창, 취소하면 내용 유지. 미리보기(입력칸 0, 표 표시, ESC 닫힘), 결재 정보(결재 정보 창), 취소(확인 → 결재 대기 문서로). 결재요청·임시저장은 누르지 않음. 다크 모드 모양은 안 봄.
 
+## S04 — 양식 관리 리뉴얼·구 양식 HTML→JSON 변환 (2026-12-09)
+- 스펙: `docs/specs/S04_form_migration.md`, 브랜치 `feat/form-s04-migration`
+- Step 1 계획 승인: 2026-12-09 "권장안(결정 1~7 전부, 보완 C·D 포함)으로 승인". 추가 지시: 파일당 1MB·최대 20개는 그대로, 요청 전체 한도만 25MB
+  - 구 70종 HTML은 아직 받지 못했다. 관리자가 직접 내려받은 HTML을 올리는 방식(운영 그룹웨어 접속 없음), 변환기는 일반 table/input/select/textarea 기준 + 직접 만든 샘플 HTML로 검증. 상위 10종 목록은 나중에 정한다.
+  - EUC-KR 지원, 가져오기 = 사용 중지 새 양식 + DRAFT 버전, 복제는 RLS 범위 안(현재 법인 또는 SYSTEM_ADMIN의 ALL), 카테고리 트리는 법인 → 카테고리(DB 변경 없음), 본문 입력(자유) 양식은 v2 변환에서 건너뜀
+- DB: `21_approval_form_admin.sql` (재실행 가능)
+  - `approval_form_templates.updated_by`·`updated_at_utc` (생성 값으로 채움)
+  - `approval_form_versions.origin` (MANUAL / V1_UPGRADE / HTML_IMPORT, CHECK)·`source_file_name`
+  - 새 테이블 없음, RLS·GRANT 변경 없음. 번호 장부(TEAM_OWNERSHIP)·deploy.sh 7b 목록 반영
+- 백엔드
+  - `GET /bff/v1/admin/approval-forms` (관리자 목록: 사용 중지 포함, 현재 법인 + ALL, company·category·status 필터, 현재·초안 버전, 정의 형식, 문서 수, 마지막 수정)
+  - `POST /admin/approval-forms/{id}/clone` (현재 게시 정의 복사 → 사용 중지 새 양식 v1 게시. 대상은 현재 법인 또는 ALL, ALL 대상이면 특정인 단계 제외)
+  - `POST /admin/approval-forms/import` (멀티파트 `files`·`companyCode`·`categoryCode`). 모든 파일을 먼저 검증하고, 하나라도 보안 검증에 걸리면 요청 전체를 거부한다(양식 생성 없음). 파일별 `error`는 변환·정의 검증 실패만. 원본 HTML·업로드 파일은 저장하지 않는다.
+  - `POST /admin/approval-forms/upgrade-v2` (게시된 v1 → v2 DRAFT, 이유와 함께 건너뛰기 보고)
+  - `AttachmentValidator.validateFormHtml`: html/htm만, 1MB(413), 파일명 규칙, NUL 거부, UTF-8(BOM)·meta EUC-KR·MS949 순으로 엄격 디코딩
+  - `LegacyHtmlFormConverter`(jsoup, 읽기 전용 파싱)·`LegacySchemaUpgrader`. 결과는 `ApprovalFormFields.validateDefinitions`로 같은 검증을 거친다 (이를 위해 `ApprovalFormFields` 클래스·메서드를 public으로 바꿈)
+  - 게시 버전이 없는 사용 중지 양식을 사용으로 바꾸면 409. 이미 사용 중인 옛 양식의 다른 항목 저장은 막지 않는다
+  - 요청 한도: Spring `max-request-size` 25MB, gw-web nginx 25m, 8443 앞단 `/gw/` include 25m (포털 server 21m는 그대로)
+- 프론트
+  - 결재양식 관리: 법인 → 카테고리 트리, 상태 필터, 사용 중지 양식 표시, 버전·정의 형식·초안·문서 수·마지막 수정, 행마다 디자이너·복제·v2 초안·사용 전환, 상단 v1 일괄 변환·구 양식 가져오기
+  - `FormImportDialog`: 올리기 전 편의 점검(확장자·1MB·20개), 파일별 결과·경고, 디자이너 바로 열기
+  - 보완 A: 기본 결재선 `timeoutHours` 보존(타입·파싱·단계 편집기, 단계마다 기한 입력. 비우면 서버 기본 24시간)
+  - 보완 C: 기본 결재선을 못 풀면 기안 화면에 서버 사유 표시
+  - 보완 D: 표 열 형식 「선택」과 선택지 편집, 선택지 없으면 저장 전 막음(자체 점검 추가)
+  - 디자이너 도구 막대에 버전 출처 배지(구 양식 가져옴·파일명 / v1→v2 자동 변환)
+  - `npm run build` 통과, `node scripts/designer-selfcheck.ts` 통과
+- 테스트: SecurityRegressionIT 51/51, ApprovalLineEditorIT 19/19, 단위 테스트 30/30 (`LegacyHtmlFormConverterTest` 7, `AttachmentValidatorFormHtmlTest` 2 추가)
+  - 추가 확인 @Order: Security 66(가져오기 권한·파일 검증·HTML 미저장·법인 격리·게시 전 사용 409), 67(목록·복제·v2 변환 권한과 범위), LineEditor 19(가져오기 → 초안 수정 → 게시 → 사용 → 기안·결재, 기한 12h 보존, v1 변환 뒤 옛 문서 유지)
+  - 한글 경로에서는 Gradle 테스트 클래스를 못 찾아 `%USERPROFILE%\gwtest-s04` worktree(ASCII 경로)에 변경분을 복사해 실행했다
+- 스테이징·적용 (2026-12-09)
+  - `~/deploy-staging/20261209-gw-s04-c233ac6` (커밋 전 작업 트리를 임시 인덱스로 묶음, HEAD 대비 30개 파일, CRLF 0개, 서버 `sha256sum -c` 7/7). 사용자가 앞단 `gw-proxy.conf` 설치·`nginx -t`·reload, `deploy.sh` 실행 (02:23 UTC 릴리스 교체, SQL 21 포함). 적용 뒤 9443 `/gw` health 200, 비로그인 `/bff/v1/me` 401, 8000 포털 200
+  - 화면 보완 묶음 `~/deploy-staging/20261209-gw-s04-055fc5d` (AdminPage.tsx만 다름, 해시 7/7): 양식 표 좁은 칸 줄바꿈 수정. 사용자가 `deploy.sh` 실행, 02:39 UTC 릴리스 교체(health 200, 비로그인 `/me` 401, 8000 200, 배포 JS `index-EDgNnYCd.js`). 적용 뒤 화면은 로그인이 끊겨 다시 보지 못했다
+- `/gw/` 수동 확인 (2026-12-09, ego-browser, SYSTEM_ADMIN, KR)
+  - 처음에는 목록이 로그인 페이지 HTML을 받아 실패했다. 포털은 계정당 세션 하나라서(`portal_access/app.py` 로그인 시 같은 사번 세션 삭제) 다른 곳에서 같은 계정으로 로그인하면 앞 세션이 끊긴다. 다시 로그인한 뒤 정상
+  - 결재양식 관리: 8개 양식, 트리 전사 공통(ALL) 7·KR 1과 카테고리별 개수, 버전·정의 형식·문서 수·마지막 수정 표시. 본문 입력 양식에는 「v2 초안」 버튼 없음
+  - 구 양식 가져오기: 샘플 `leave_basic.html`(KR) → 「휴가 신청서 (샘플)」 항목 6개, 경고 2건(결재란 표 건너뜀, iframe → 안내 글). 목록에 사용 중지·초안 v1·게시 전으로 표시. **테스트 서버에 이 양식(IMP_20261209023022_1)이 사용 중지 상태로 남아 있다**
+  - 디자이너: 「v1 초안」, 「구 양식 가져옴 · leave_basic.html」 배지, 기본 결재선 1단계 기한 24시간 칸. 표 추가 → 1열 형식 「선택」 → 선택지 입력 → 캔버스 표에 선택지 표시. 저장하지 않고 닫음
+  - 휴가신청서 기안 화면(저장·상신 안 함): 기본 결재선 김대원 부장 결재 → 최현성 이사 합의. 기본 결재선 API에 기한 12h·24h 유지
+  - 화면 문제: 양식 표의 카테고리·버전·문서 칸이 한 글자씩 줄바꿈되었다. 고쳐서 빌드했고, 같은 스타일을 실제 화면에 넣어 넘침 0·버튼 두 줄을 확인했다(보완 묶음 적용 전)
+- 확인 안 한 것
+  - 보완 C의 오류 문구: 이 환경은 역할이 풀려서 422가 나지 않는다(IT·코드로만 확인)
+  - 화면에서 복제·사용 전환·v1 일괄 변환·게시 (데이터를 바꾸는 동작이라 IT로만 검증)
+  - 실제 구 그룹웨어 HTML 변환 품질 (원본 미확보)
+  - EUC-KR 파일 업로드를 화면으로 해 보지는 않음 (단위 테스트로만)
+- 후속 작업·결정 필요
+  - 구 70종 HTML 확보 뒤 상위 10종 변환 결과를 보고 변환 규칙 보정
+  - 보완 묶음 적용 뒤 양식 표 모양을 화면에서 다시 확인
+  - 테스트 서버에 남긴 샘플 양식(사용 중지) 정리 여부
+  - 커밋 `038205e`, 브랜치 `feat/form-s04-migration` PR (병합은 사용자)

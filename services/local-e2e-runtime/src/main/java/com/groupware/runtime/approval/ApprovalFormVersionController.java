@@ -45,6 +45,7 @@ public class ApprovalFormVersionController {
         requireForm(ctx, formId, false);
         return jdbc.queryForList(
             "SELECT v.version_id, v.version_no, v.status, v.created_by, v.created_at_utc, v.published_at_utc, v.schema_json::text AS schema_json, " +
+            "v.origin, v.source_file_name, " +
             "(v.version_id = f.current_version_id) AS is_current " +
             "FROM approval_form_versions v JOIN approval_form_templates f ON f.form_id = v.form_id WHERE v.form_id = ? ORDER BY v.version_no DESC",
             formId);
@@ -60,12 +61,28 @@ public class ApprovalFormVersionController {
         String schemaJson = req != null && req.get("schema") != null
             ? validated(req.get("schema"))
             : jdbc.queryForObject("SELECT schema_json::text FROM approval_form_templates WHERE form_id = ?", String.class, formId);
+        Map<String, Object> created = insertDraft(jdbc, formId, schemaJson, ctx.userId(), "MANUAL", null);
+        rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", formId + "/v" + created.get("versionNo"), "ADMIN_MANAGE", "ALLOW");
+        return created;
+    }
+
+    /**
+     * DRAFT 버전 추가 (직접 설계·v1 변환·HTML 가져오기 공용). 호출자가 양식 관리 권한·정의 검증·양식 행 잠금을 마친 트랜잭션에서 부른다.
+     * origin: MANUAL / V1_UPGRADE / HTML_IMPORT (DB CHECK 와 같음)
+     */
+    public static Map<String, Object> insertDraft(JdbcTemplate jdbc, long formId, String schemaJson, String userId, String origin, String sourceFileName) {
         int versionNo = nextVersionNo(jdbc, formId);
         Long versionId = jdbc.queryForObject(
-            "INSERT INTO approval_form_versions (form_id, version_no, schema_json, status, created_by) VALUES (?, ?, ?::jsonb, 'DRAFT', ?) RETURNING version_id",
-            Long.class, formId, versionNo, schemaJson, ctx.userId());
-        rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", formId + "/v" + versionNo, "ADMIN_MANAGE", "ALLOW");
+            "INSERT INTO approval_form_versions (form_id, version_no, schema_json, status, created_by, origin, source_file_name) " +
+            "VALUES (?, ?, ?::jsonb, 'DRAFT', ?, ?, ?) RETURNING version_id",
+            Long.class, formId, versionNo, schemaJson, userId, origin, sourceFileName);
+        touch(jdbc, formId, userId);
         return result(versionId, versionNo, "DRAFT");
+    }
+
+    /** 양식 관리 목록의 마지막 수정자·일시 */
+    public static void touch(JdbcTemplate jdbc, long formId, String userId) {
+        jdbc.update("UPDATE approval_form_templates SET updated_by = ?, updated_at_utc = now() WHERE form_id = ?", userId, formId);
     }
 
     @PutMapping("/{versionId}")
@@ -78,6 +95,7 @@ public class ApprovalFormVersionController {
         if (!"DRAFT".equals(v.get("status"))) throw new ResponseStatusException(HttpStatus.CONFLICT, "게시·폐기된 버전은 고칠 수 없습니다. 새 버전을 만드세요.");
         if (req.get("schema") == null) throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "양식 정의(schema)가 필요합니다.");
         jdbc.update("UPDATE approval_form_versions SET schema_json = ?::jsonb WHERE version_id = ? AND status = 'DRAFT'", validated(req.get("schema")), versionId);
+        touch(jdbc, formId, ctx.userId());
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", formId + "/v" + v.get("version_no"), "ADMIN_MANAGE", "ALLOW");
         return result(versionId, ((Number) v.get("version_no")).intValue(), "DRAFT");
     }
@@ -93,6 +111,7 @@ public class ApprovalFormVersionController {
         if (!"DRAFT".equals(v.get("status"))) throw new ResponseStatusException(HttpStatus.CONFLICT, "DRAFT 버전만 게시할 수 있습니다.");
         jdbc.update("UPDATE approval_form_versions SET status = 'PUBLISHED', published_at_utc = now() WHERE version_id = ?", versionId);
         makeCurrent(jdbc, formId, versionId);
+        touch(jdbc, formId, ctx.userId());
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", formId + "/v" + v.get("version_no"), "ADMIN_MANAGE", "ALLOW");
         return result(versionId, ((Number) v.get("version_no")).intValue(), "PUBLISHED");
     }
@@ -109,6 +128,7 @@ public class ApprovalFormVersionController {
             throw new ResponseStatusException(HttpStatus.CONFLICT, "지금 쓰는 버전이 아닌 게시 버전만 폐기할 수 있습니다.");
         }
         jdbc.update("UPDATE approval_form_versions SET status = 'RETIRED' WHERE version_id = ?", versionId);
+        touch(jdbc, formId, ctx.userId());
         rlsAudit.recordAudit(ctx, "approval-service", "APPROVAL_FORM", formId + "/v" + v.get("version_no"), "ADMIN_MANAGE", "ALLOW");
         return result(versionId, ((Number) v.get("version_no")).intValue(), "RETIRED");
     }
@@ -128,6 +148,7 @@ public class ApprovalFormVersionController {
             "VALUES (?, ?, ?::jsonb, 'PUBLISHED', ?, now()) RETURNING version_id",
             Long.class, formId, nextVersionNo(jdbc, formId), schemaJson, userId);
         makeCurrent(jdbc, formId, versionId);
+        touch(jdbc, formId, userId);
     }
 
     private static void makeCurrent(JdbcTemplate jdbc, long formId, long versionId) {

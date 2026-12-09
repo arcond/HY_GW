@@ -184,16 +184,25 @@ export const PropertyPanel: React.FC<{
               <div className="field">
                 <label>열 (1~6개)</label>
                 {cols.map((c, i) => (
-                  <div key={i} className="dz-row">
-                    <input aria-label={`${i + 1}열 이름`} value={c.label} disabled={disabled} onChange={(e) => setCols(cols.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))} />
-                    <select aria-label={`${i + 1}열 형식`} value={c.type ?? "text"} disabled={disabled}
-                      onChange={(e) => setCols(cols.map((x, j) => (j === i ? { ...x, type: e.target.value as GridColumn["type"] } : x)))}>
-                      <option value="text">글</option><option value="number">숫자</option><option value="date">날짜</option>
-                      {/* 선택지 편집은 아직 없다. 기존 select 열은 형식을 지우지 않게 그대로 보인다 */}
-                      {c.type === "select" && <option value="select">선택 (기존)</option>}
-                    </select>
-                    <button type="button" className="btn btn-sm" aria-label={`${i + 1}열 삭제`} disabled={disabled || cols.length <= 1} onClick={() => setCols(cols.filter((_, j) => j !== i))}>✕</button>
-                  </div>
+                  <React.Fragment key={i}>
+                    <div className="dz-row">
+                      <input aria-label={`${i + 1}열 이름`} value={c.label} disabled={disabled} onChange={(e) => setCols(cols.map((x, j) => (j === i ? { ...x, label: e.target.value } : x)))} />
+                      <select aria-label={`${i + 1}열 형식`} value={c.type ?? "text"} disabled={disabled}
+                        onChange={(e) => {
+                          const type = e.target.value as GridColumn["type"];
+                          // 선택 열이 아니게 되면 선택지를 지운다 (서버는 select 열에만 options 를 받는다)
+                          setCols(cols.map((x, j) => (j === i ? (type === "select" ? { ...x, type, options: x.options ?? [] } : { key: x.key, label: x.label, type }) : x)));
+                        }}>
+                        <option value="text">글</option><option value="number">숫자</option><option value="date">날짜</option><option value="select">선택</option>
+                      </select>
+                      <button type="button" className="btn btn-sm" aria-label={`${i + 1}열 삭제`} disabled={disabled || cols.length <= 1} onClick={() => setCols(cols.filter((_, j) => j !== i))}>✕</button>
+                    </div>
+                    {/* S04 보완 D: 표의 선택 열 선택지 (가져온 양식의 select 열도 여기서 고친다). 1~100개는 서버가 검증 */}
+                    {c.type === "select" && (
+                      <LinesInput label={`${c.label || `${i + 1}열`} 선택지 (한 줄에 하나)`} rows={3} value={c.options ?? []} disabled={disabled}
+                        onChange={(options) => setCols(cols.map((x, j) => (j === i ? { ...x, options } : x)))} />
+                    )}
+                  </React.Fragment>
                 ))}
                 <button type="button" className="btn btn-sm" disabled={disabled || cols.length >= 6}
                   onClick={() => { const used = new Set(cols.map((c) => c.key)); let n = cols.length + 1; while (used.has(`c${n}`)) n++; setCols([...cols, { key: `c${n}`, label: `${n}열` }]); }}>+ 열 추가</button>

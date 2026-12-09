@@ -118,4 +118,14 @@ assert.equal(h.present.notes, undefined);
 h = redo(h);
 assert.deepEqual(h.present.notes, ["ab"]);
 
+// S04 보완 D: 표의 선택 열은 선택지가 있어야 한다
+const gridSchema = (options?: string[]): Schema => ({
+  schemaVersion: 2,
+  fields: [{ key: "items", label: "품목", type: "grid", rows: 0, columns: [{ key: "c1", label: "구분", type: "select", ...(options ? { options } : {}) }] }],
+  layout: { sections: [{ columns: 1, rows: [[{ field: "items" }]] }] },
+} as Schema);
+assert.ok(validate(gridSchema()).some((e) => e.message.includes("선택 열")));
+assert.ok(validate(gridSchema([" "])).some((e) => e.message.includes("선택 열")));
+assert.ok(!validate(gridSchema(["소모품", "비품"])).some((e) => e.message.includes("선택 열")));
+
 console.log("designer-selfcheck: 모두 통과");

@@ -1,0 +1,22 @@
+<!DOCTYPE html>
+<!-- 테스트 전용 샘플 양식 (직접 작성, 운영 양식 아님): 반복 행 표(grid), 표 밖 한 줄 입력, 7열 표 -->
+<html>
+<head><meta charset="utf-8"><title>구매 요청서 (샘플)</title></head>
+<body>
+  <div>요청일: <input type="date" name="reqFrom"> ~ <input type="date" name="reqTo"></div>
+  <table>
+    <caption>품목 내역</caption>
+    <tr><th>품목</th><th>수량</th><th>납기</th><th>구분</th></tr>
+    <tr><td><input name="item1"></td><td><input type="number" name="qty1"></td><td><input type="text" class="date" name="due1"></td>
+        <td><select name="kind1"><option>소모품</option><option>비품</option></select></td></tr>
+    <tr><td><input name="item2"></td><td><input type="number" name="qty2"></td><td><input type="text" class="date" name="due2"></td>
+        <td><select name="kind2"><option>소모품</option><option>비품</option></select></td></tr>
+    <tr><td><input name="item3"></td><td><input type="number" name="qty3"></td><td><input type="text" class="date" name="due3"></td>
+        <td><select name="kind3"><option>소모품</option><option>비품</option></select></td></tr>
+  </table>
+  <table>
+    <tr><th>A</th><th>B</th><th>C</th><th>D</th><th>E</th><th>F</th><th>G</th></tr>
+    <tr><td><input></td><td><input></td><td><input></td><td><input></td><td><input></td><td><input></td><td><input></td></tr>
+  </table>
+</body>
+</html>
